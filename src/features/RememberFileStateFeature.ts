@@ -494,13 +494,17 @@ export class RememberFileStateFeature implements Feature {
             options?.eState ||
             options?.state ||
             file.extension !== "md" ||
-            !(leaf.view instanceof MarkdownView) ||
-            leaf.view.getMode() !== "source" ||
-            leaf.view.file === file ||
             !leaf.parentSplit
         ) return;
 
-        const { cursor, scroll } = this.ephemeralStates[this.getFileId(leaf.view, file)] ?? {};
+        const view = leaf.view;
+        if (view instanceof MarkdownView) {
+            if (view.getMode() !== "source" || view.file === file) return;
+        } else if (view.getViewType() !== "empty") {
+            return;
+        }
+
+        const { cursor, scroll } = this.ephemeralStates[this.getFileId(leaf, file)] ?? {};
         if (!cursor || scroll == null) return;
         if (leaf.parentSplit.children.some((other) =>
             other instanceof WorkspaceLeaf && other.view instanceof FileView && other.view.file === file
@@ -542,10 +546,12 @@ export class RememberFileStateFeature implements Feature {
         // File-open event is invoked on switching tabs!
         // This keeps track of all currently opened leafs.
         // Might make the isFileOpenedInSplit redundant.
-        let isOpened = this.openLeafIds.has(this.getFileId(fileLeaf.view));
+        let isOpened = this.openLeafIds.has(this.getFileId(fileLeaf, file));
         this.openLeafIds.clear();
         this.plugin.app.workspace.iterateRootLeaves((leaf) => {
-            if (leaf.view instanceof FileView) this.openLeafIds.add(this.getFileId(leaf.view));
+            if (leaf.view instanceof FileView && leaf.view.file) {
+                this.openLeafIds.add(this.getFileId(leaf, leaf.view.file));
+            }
         });
         if (isOpened) return;
 
@@ -667,7 +673,7 @@ export class RememberFileStateFeature implements Feature {
             scrollTop = Infinity;
         } else {
             // Read state of file with split id.
-            const fileId = this.getFileId(view);
+            const fileId = this.getFileId(view.leaf, view.file);
             const ephemeralState = this.ephemeralStates[fileId];
             if (!ephemeralState) return;
             ({ cursor, scroll, scrollTop } = ephemeralState);
@@ -836,8 +842,8 @@ export class RememberFileStateFeature implements Feature {
     /**
      * Returns the file id based on the file path and split id.
      */
-    private getFileId(view: FileView, file = view.file): string {
-        const splitId = this.getSplitIdOfLeaf(view.leaf);
+    private getFileId(leaf: WorkspaceLeaf, file: TFile): string {
+        const splitId = this.getSplitIdOfLeaf(leaf);
         if (splitId === "") {
             return file.path;
         } else {
@@ -875,7 +881,7 @@ export class RememberFileStateFeature implements Feature {
         }
         if (!view) return;
 
-        const fileId = this.getFileId(view);
+        const fileId = this.getFileId(view.leaf, view.file);
 
         const timestamp = Date.now();
 
