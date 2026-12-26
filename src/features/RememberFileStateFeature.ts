@@ -13,9 +13,21 @@ import {
     normalizePath,
     setIcon,
 } from "obsidian";
-import type { Setting, TextComponent } from "obsidian";
+import { around } from "monkey-around";
+import type { OpenViewState, Setting, TextComponent } from "obsidian";
 import type { Feature, FeatureSettingsDefinition, ScrollingPlugin } from "@core/Feature";
 import type { CustomRenderContext } from "@core/settings.schema";
+
+// Restore the selection without focusing the editor or revealing an off-screen cursor.
+function restoreSelection(editor: Editor, cursor: EditorRange): void {
+    editor.cm.dispatch({
+        selection: {
+            anchor: editor.posToOffset(cursor.from),
+            head: editor.posToOffset(cursor.to),
+        },
+        scrollIntoView: false,
+    });
+}
 
 interface EphemeralState {
     timestamp: number;
@@ -33,7 +45,7 @@ export class RememberFileStateFeature implements Feature {
         items: [
             {
                 name: "Mode",
-                desc: "Start at the top/bottom of the file, or restore the cursor or scroll position.",
+                desc: "Restoring both keeps your reading position even when the cursor is off-screen.",
                 control: {
                     type: "dropdown",
                     key: "restoreScrollMode",
@@ -43,6 +55,7 @@ export class RememberFileStateFeature implements Feature {
                         bottom: "Start at bottom",
                         cursor: "Restore Cursor position",
                         scroll: "Restore scroll position",
+                        both: "Restore scroll and cursor positions",
                     },
                 },
             },
@@ -149,7 +162,7 @@ export class RememberFileStateFeature implements Feature {
                     step: 5,
                     disabled: (): boolean => {
                         const mode = this.plugin.settings.restoreScrollMode;
-                        return mode === "top" || mode === "cursor";
+                        return mode === "top" || mode === "cursor" || mode === "both";
                     },
                 },
             },
@@ -226,8 +239,44 @@ export class RememberFileStateFeature implements Feature {
             true,
         );
 
-        // TODO: consider simply patching into WorkspaceLeaf.setViewState. It contains info about flashing element
-        // see core/events for monkey patching
+        // Supply both positions during ordinary note switches, before the file-open retry loop.
+        const getOpeningState = (leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) =>
+            this.getOpeningState(leaf, file, options);
+        const { restoring } = this;
+        plugin.register(
+            around(WorkspaceLeaf.prototype, {
+                openFile(original) {
+                    return async function (this: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
+                        const state = getOpeningState(this, file, options);
+                        // Keep the fallback from overwriting an explicit navigation target.
+                        const target = plugin.settings.restoreScrollMode === "both" && options?.eState;
+                        if (!state && !target) return original.call(this, file, options);
+
+                        const opening = { file };
+                        restoring.set(this, opening);
+                        try {
+                            // Desktop Obsidian forces focus for eState.cursor, even with focus: false.
+                            if (state && options?.active === false) {
+                                await original.call(this, file, { ...options, eState: { scroll: state.scroll } });
+                                const view = this.view;
+                                if (
+                                    restoring.get(this) === opening &&
+                                    view instanceof MarkdownView &&
+                                    view.file === file &&
+                                    view.getMode() === "source"
+                                ) {
+                                    restoreSelection(view.editor, state.cursor);
+                                }
+                            } else {
+                                await original.call(this, file, state ? { ...options, eState: state } : options);
+                            }
+                        } finally {
+                            if (restoring.get(this) === opening) restoring.delete(this);
+                        }
+                    };
+                },
+            }),
+        );
 
         plugin.events.onScroll(this.scrollHandler.bind(this));
         plugin.events.onMouseUp(this.mouseUpHandler.bind(this));
@@ -433,6 +482,33 @@ export class RememberFileStateFeature implements Feature {
         this.storeStateDebounced();
     }
 
+    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile }>();
+
+    private getOpeningState(leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
+        const { settings, events } = this.plugin;
+        if (
+            !this.workspaceInitialized ||
+            settings.restoreScrollMode !== "both" ||
+            settings.restoreScrollInitialOnly ||
+            events.isOpeningWithLink ||
+            options?.eState ||
+            options?.state ||
+            file.extension !== "md" ||
+            !(leaf.view instanceof MarkdownView) ||
+            leaf.view.getMode() !== "source" ||
+            leaf.view.file === file ||
+            !leaf.parentSplit
+        ) return;
+
+        const { cursor, scroll } = this.ephemeralStates[this.getFileId(leaf.view, file)] ?? {};
+        if (!cursor || scroll == null) return;
+        if (leaf.parentSplit.children.some((other) =>
+            other instanceof WorkspaceLeaf && other.view instanceof FileView && other.view.file === file
+        )) return;
+
+        return { cursor, scroll };
+    }
+
     /**
      * On file open.
      * Restores file state of the opened file.
@@ -441,7 +517,7 @@ export class RememberFileStateFeature implements Feature {
      * Does not restore if heading link is used or links are disabled and any link is used.
      * Might break if the same file is opened twice in different tabs simultaneously .
      */
-    private fileOpenHandler(_file: TFile): void {
+    private fileOpenHandler(file: TFile | null): void {
         // Do not restore on initial load. Responsiblity of layoutReadyHandler.
         if (!this.workspaceInitialized) return;
         if (this.plugin.settings.restoreScrollInitialOnly) return;
@@ -461,7 +537,7 @@ export class RememberFileStateFeature implements Feature {
 
         // Get the currently opened leaf
         let fileLeaf = (this.plugin.app.workspace.getActiveFileView()?.leaf as FileLeaf) || null;
-        if (fileLeaf === null) return;
+        if (!file || !fileLeaf || fileLeaf.view.file !== file) return;
 
         // File-open event is invoked on switching tabs!
         // This keeps track of all currently opened leafs.
@@ -476,6 +552,12 @@ export class RememberFileStateFeature implements Feature {
         // Check whether the same file is already opened in other tab of the same split.
         if (this.isFileOpenedInSplit(fileLeaf)) return;
 
+        // The opening leaf already received its position. Do not scroll it again.
+        if (this.restoring.get(fileLeaf)?.file === file) {
+            this.writeStatesFileDebounced();
+            return;
+        }
+
         // Must be reset in iter!
         this.numOpeningFiles += 1;
 
@@ -486,7 +568,10 @@ export class RememberFileStateFeature implements Feature {
             // Check again if heading link/search was used, in case file loads slowly.
             const headingLinkUsed =
                 this.plugin.app.workspace.containerEl.querySelector(".is-flashing");
-            if (headingLinkUsed) return;
+            if (headingLinkUsed || fileLeaf.view.file !== file) {
+                this.numOpeningFiles -= 1;
+                return;
+            }
 
             if (fileLeaf && fileLeaf.working && numFrames++ < MAX_ATTEMPTS) {
                 window.requestAnimationFrame(iter);
@@ -588,8 +673,11 @@ export class RememberFileStateFeature implements Feature {
             ({ cursor, scroll, scrollTop } = ephemeralState);
         }
 
-        if (view instanceof MarkdownView && view.getMode() === "source" && (scroll || cursor)) {
-            if (cursor && this.plugin.settings.restoreScrollMode === "cursor") {
+        if (view instanceof MarkdownView && view.getMode() === "source" && (scroll != null || cursor)) {
+            if (this.plugin.settings.restoreScrollMode === "both") {
+                if (cursor) restoreSelection(view.editor, cursor);
+                if (scroll != null) view.setEphemeralState({ scroll });
+            } else if (cursor && this.plugin.settings.restoreScrollMode === "cursor") {
                 // Preserve focus in the navigator and avoid replaying a stale selection on quick switches.
                 view.editor.setSelection(cursor.from, cursor.to);
                 view.editor.scrollIntoView(cursor, true);
@@ -748,12 +836,12 @@ export class RememberFileStateFeature implements Feature {
     /**
      * Returns the file id based on the file path and split id.
      */
-    private getFileId(view: FileView): string {
+    private getFileId(view: FileView, file = view.file): string {
         const splitId = this.getSplitIdOfLeaf(view.leaf);
         if (splitId === "") {
-            return view.file.path;
+            return file.path;
         } else {
-            return view.file.path + "#" + splitId;
+            return file.path + "#" + splitId;
         }
     }
 
