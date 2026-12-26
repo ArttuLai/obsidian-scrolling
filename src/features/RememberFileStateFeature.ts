@@ -138,8 +138,8 @@ export class RememberFileStateFeature implements Feature {
                 },
             },
             {
-                name: "Delay after opening a note",
-                desc: "Number of milliseconds to wait before restoring position.\nUse if restoring works unreliably.",
+                name: "Scroll retry delay",
+                desc: "Milliseconds before repeating the scroll in scroll position or bottom mode.",
                 control: {
                     type: "slider",
                     key: "restoreScrollDelay",
@@ -148,7 +148,8 @@ export class RememberFileStateFeature implements Feature {
                     max: 300,
                     step: 5,
                     disabled: (): boolean => {
-                        return this.plugin.settings.restoreScrollMode === "top";
+                        const mode = this.plugin.settings.restoreScrollMode;
+                        return mode === "top" || mode === "cursor";
                     },
                 },
             },
@@ -589,13 +590,9 @@ export class RememberFileStateFeature implements Feature {
 
         if (view instanceof MarkdownView && view.getMode() === "source" && (scroll || cursor)) {
             if (cursor && this.plugin.settings.restoreScrollMode === "cursor") {
-                view.editor.setCursor(cursor.from);
-                view.setEphemeralState({ cursor, scroll, focus: true });
+                // Preserve focus in the navigator and avoid replaying a stale selection on quick switches.
+                view.editor.setSelection(cursor.from, cursor.to);
                 view.editor.scrollIntoView(cursor, true);
-                window.setTimeout(() => {
-                    view.setEphemeralState({ cursor, focus: true });
-                    view.editor.scrollIntoView(cursor, true);
-                }, this.plugin.settings.restoreScrollDelay);
             } else {
                 view.setEphemeralState({ scroll });
                 window.setTimeout(() => {
