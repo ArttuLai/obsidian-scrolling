@@ -536,8 +536,10 @@ export class RememberFileStateFeature implements Feature {
             !this.workspaceInitialized ||
             settings.restoreScrollMode !== "both" ||
             settings.restoreScrollInitialOnly ||
-            events.isOpeningWithLink ||
-            options?.state ||
+            (events.isOpeningWithLink && !settings.restoreScrollFileLink) ||
+            // Plain wikilinks supply an empty view state. Heading and block
+            // destinations are already handled by hasNavigationTarget.
+            (options?.state && Object.keys(options.state).length > 0) ||
             file.extension !== "md" ||
             !leaf.parentSplit
         ) return;
