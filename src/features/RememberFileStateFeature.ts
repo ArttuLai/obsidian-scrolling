@@ -14,9 +14,17 @@ import {
     setIcon,
 } from "obsidian";
 import { around } from "monkey-around";
-import type { OpenViewState, Setting, TextComponent } from "obsidian";
+import type { OpenViewState, Setting, TextComponent, ViewState } from "obsidian";
 import type { Feature, FeatureSettingsDefinition, ScrollingPlugin } from "@core/Feature";
 import type { CustomRenderContext } from "@core/settings.schema";
+
+// Explicit destinations take precedence over both early and fallback restoration.
+function hasNavigationTarget(state: OpenViewState["eState"]): boolean {
+    if (!state) return false;
+    return !!(state.rename || state.focusMetadata || state.subpath) || [
+        "cursor", "scroll", "line", "startLoc", "endLoc", "match", "propertyMatches",
+    ].some((key) => state[key] != null);
+}
 
 // Restore the selection without focusing the editor or revealing an off-screen cursor.
 function restoreSelection(editor: Editor, cursor: EditorRange): void {
@@ -27,6 +35,48 @@ function restoreSelection(editor: Editor, cursor: EditorRange): void {
         },
         scrollIntoView: false,
     });
+}
+
+// A saved viewport can be applied correctly and then reset to the top during layout.
+// Check once after layout settles. Never replay a cursor or override user input.
+function watchRestoredScroll(
+    leaf: WorkspaceLeaf,
+    path: string,
+    scroll: number,
+    checks: Map<WorkspaceLeaf, AbortController>,
+) {
+    const win = leaf.view.containerEl.win;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const cancel = () => controller.abort();
+    checks.set(leaf, controller);
+    let timer: number | undefined;
+    signal.addEventListener("abort", () => {
+        win.clearTimeout(timer);
+        checks.delete(leaf);
+    }, { once: true });
+    for (const event of ["wheel", "pointerdown", "touchstart", "keydown"]) {
+        win.addEventListener(event, cancel, { capture: true, passive: true, signal });
+    }
+    return {
+        cancel,
+        schedule() {
+            if (signal.aborted) return;
+            timer = win.setTimeout(() => {
+                cancel();
+                const view = leaf.view;
+                if (
+                    view instanceof MarkdownView &&
+                    view.file?.path === path &&
+                    view.getMode() === "source" &&
+                    view.containerEl.isConnected &&
+                    view.editor.getScrollInfo().top === 0
+                ) {
+                    view.setEphemeralState({ scroll });
+                }
+            }, 150);
+        },
+    };
 }
 
 interface EphemeralState {
@@ -242,22 +292,65 @@ export class RememberFileStateFeature implements Feature {
         // Supply both positions during ordinary note switches, before the file-open retry loop.
         const getOpeningState = (leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) =>
             this.getOpeningState(leaf, file, options);
-        const { restoring } = this;
+        const { restoring, pendingTargets } = this;
+        const scrollChecks = new Map<WorkspaceLeaf, AbortController>();
+        plugin.register(() => scrollChecks.forEach((check) => check.abort()));
         plugin.register(
             around(WorkspaceLeaf.prototype, {
+                setViewState(original) {
+                    return async function (
+                        this: WorkspaceLeaf,
+                        state: ViewState & { popstate?: boolean },
+                        ephemeral?: OpenViewState["eState"],
+                    ) {
+                        // Back/Forward bypass openFile. The file-open event can arrive
+                        // after setViewState resolves, so expire the target on the next
+                        // transition instead of clearing it when the promise settles.
+                        scrollChecks.get(this)?.abort();
+                        pendingTargets.delete(this);
+                        const path = state.state?.file;
+                        if (
+                            state.type !== "markdown" ||
+                            typeof path !== "string" ||
+                            plugin.settings.restoreScrollMode !== "both" ||
+                            !(state.popstate ? ephemeral?.scroll != null : hasNavigationTarget(ephemeral))
+                        ) return original.call(this, state, ephemeral);
+
+                        const target = { path };
+                        pendingTargets.set(this, target);
+                        const scroll = ephemeral?.scroll;
+                        // Quick Switcher opens foreground notes with active: true. Only
+                        // retry positions we supplied, never a caller's explicit target.
+                        const opening = restoring.get(this);
+                        const restored = opening?.file.path === path && opening.checkScroll;
+                        const check = (state.popstate || restored) && typeof scroll === "number" && scroll > 0
+                            ? watchRestoredScroll(this, path, scroll, scrollChecks)
+                            : null;
+                        try {
+                            await original.call(this, state, ephemeral);
+                            check?.schedule();
+                        } catch (error) {
+                            check?.cancel();
+                            if (pendingTargets.get(this) === target) pendingTargets.delete(this);
+                            throw error;
+                        }
+                    };
+                },
                 openFile(original) {
                     return async function (this: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
-                        const state = getOpeningState(this, file, options);
-                        // Keep the fallback from overwriting an explicit navigation target.
-                        const target = plugin.settings.restoreScrollMode === "both" && options?.eState;
+                        const supplied = options?.eState;
+                        const target = plugin.settings.restoreScrollMode === "both" && hasNavigationTarget(supplied);
+                        const state = target ? undefined : getOpeningState(this, file, options);
                         if (!state && !target) return original.call(this, file, options);
 
-                        const opening = { file };
+                        const background = options?.active === false || supplied?.focus === false;
+                        const opening = { file, checkScroll: !!state && !background };
                         restoring.set(this, opening);
                         try {
                             // Desktop Obsidian forces focus for eState.cursor, even with focus: false.
-                            if (state && options?.active === false) {
-                                await original.call(this, file, { ...options, eState: { scroll: state.scroll } });
+                            if (state && background) {
+                                const eState = { ...supplied, scroll: state.scroll };
+                                await original.call(this, file, { ...options, eState });
                                 const view = this.view;
                                 if (
                                     restoring.get(this) === opening &&
@@ -268,7 +361,9 @@ export class RememberFileStateFeature implements Feature {
                                     restoreSelection(view.editor, state.cursor);
                                 }
                             } else {
-                                await original.call(this, file, state ? { ...options, eState: state } : options);
+                                await original.call(this, file, state ? {
+                                    ...options, eState: { ...supplied, ...state },
+                                } : options);
                             }
                         } finally {
                             if (restoring.get(this) === opening) restoring.delete(this);
@@ -482,7 +577,8 @@ export class RememberFileStateFeature implements Feature {
         this.storeStateDebounced();
     }
 
-    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile }>();
+    private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
+    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile; checkScroll: boolean }>();
 
     private getOpeningState(leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
         const { settings, events } = this.plugin;
@@ -491,7 +587,6 @@ export class RememberFileStateFeature implements Feature {
             settings.restoreScrollMode !== "both" ||
             settings.restoreScrollInitialOnly ||
             events.isOpeningWithLink ||
-            options?.eState ||
             options?.state ||
             file.extension !== "md" ||
             !leaf.parentSplit
@@ -559,7 +654,8 @@ export class RememberFileStateFeature implements Feature {
         if (this.isFileOpenedInSplit(fileLeaf)) return;
 
         // The opening leaf already received its position. Do not scroll it again.
-        if (this.restoring.get(fileLeaf)?.file === file) {
+        if (this.pendingTargets.get(fileLeaf)?.path === file.path || this.restoring.get(fileLeaf)?.file === file) {
+            this.pendingTargets.delete(fileLeaf);
             this.writeStatesFileDebounced();
             return;
         }
