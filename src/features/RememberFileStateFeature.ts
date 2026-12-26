@@ -37,48 +37,6 @@ function restoreSelection(editor: Editor, cursor: EditorRange): void {
     });
 }
 
-// A saved viewport can be applied correctly and then reset to the top during layout.
-// Check once after layout settles. Never replay a cursor or override user input.
-function watchRestoredScroll(
-    leaf: WorkspaceLeaf,
-    path: string,
-    scroll: number,
-    checks: Map<WorkspaceLeaf, AbortController>,
-) {
-    const win = leaf.view.containerEl.win;
-    const controller = new AbortController();
-    const { signal } = controller;
-    const cancel = () => controller.abort();
-    checks.set(leaf, controller);
-    let timer: number | undefined;
-    signal.addEventListener("abort", () => {
-        win.clearTimeout(timer);
-        checks.delete(leaf);
-    }, { once: true });
-    for (const event of ["wheel", "pointerdown", "touchstart", "keydown"]) {
-        win.addEventListener(event, cancel, { capture: true, passive: true, signal });
-    }
-    return {
-        cancel,
-        schedule() {
-            if (signal.aborted) return;
-            timer = win.setTimeout(() => {
-                cancel();
-                const view = leaf.view;
-                if (
-                    view instanceof MarkdownView &&
-                    view.file?.path === path &&
-                    view.getMode() === "source" &&
-                    view.containerEl.isConnected &&
-                    view.editor.getScrollInfo().top === 0
-                ) {
-                    view.setEphemeralState({ scroll });
-                }
-            }, 150);
-        },
-    };
-}
-
 interface EphemeralState {
     timestamp: number;
     scroll?: number;
@@ -293,8 +251,6 @@ export class RememberFileStateFeature implements Feature {
         const getOpeningState = (leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) =>
             this.getOpeningState(leaf, file, options);
         const { restoring, pendingTargets } = this;
-        const scrollChecks = new Map<WorkspaceLeaf, AbortController>();
-        plugin.register(() => scrollChecks.forEach((check) => check.abort()));
         plugin.register(
             around(WorkspaceLeaf.prototype, {
                 setViewState(original) {
@@ -306,7 +262,6 @@ export class RememberFileStateFeature implements Feature {
                         // Back/Forward bypass openFile. The file-open event can arrive
                         // after setViewState resolves, so expire the target on the next
                         // transition instead of clearing it when the promise settles.
-                        scrollChecks.get(this)?.abort();
                         pendingTargets.delete(this);
                         const path = state.state?.file;
                         if (
@@ -318,20 +273,10 @@ export class RememberFileStateFeature implements Feature {
 
                         const target = { path };
                         pendingTargets.set(this, target);
-                        const scroll = ephemeral?.scroll;
-                        // Quick Switcher opens foreground notes with active: true. Only
-                        // retry positions we supplied, never a caller's explicit target.
-                        const opening = restoring.get(this);
-                        const restored = opening?.file.path === path && opening.checkScroll;
-                        const check = (state.popstate || restored) && typeof scroll === "number" && scroll > 0
-                            ? watchRestoredScroll(this, path, scroll, scrollChecks)
-                            : null;
                         const finish = plugin.events.beginPositionRestore(this);
                         try {
                             await original.call(this, state, ephemeral);
-                            check?.schedule();
                         } catch (error) {
-                            check?.cancel();
                             if (pendingTargets.get(this) === target) pendingTargets.delete(this);
                             throw error;
                         } finally {
@@ -347,7 +292,7 @@ export class RememberFileStateFeature implements Feature {
                         if (!state && !target) return original.call(this, file, options);
 
                         const background = options?.active === false || supplied?.focus === false;
-                        const opening = { file, checkScroll: !!state && !background };
+                        const opening = { file };
                         restoring.set(this, opening);
                         const finish = plugin.events.beginPositionRestore(this);
                         try {
@@ -583,7 +528,7 @@ export class RememberFileStateFeature implements Feature {
     }
 
     private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
-    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile; checkScroll: boolean }>();
+    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile }>();
 
     private getOpeningState(leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
         const { settings, events } = this.plugin;
