@@ -48,6 +48,22 @@ export class Events {
      */
     public isOpeningWithLink = false;
 
+    // A leaf can be reused for another note while an earlier open is still pending.
+    private readonly positionRestores = new WeakMap<WorkspaceLeaf, number>();
+
+    public beginPositionRestore(leaf: WorkspaceLeaf): () => void {
+        this.positionRestores.set(leaf, (this.positionRestores.get(leaf) ?? 0) + 1);
+        return () => {
+            const remaining = this.positionRestores.get(leaf) - 1;
+            if (remaining > 0) this.positionRestores.set(leaf, remaining);
+            else this.positionRestores.delete(leaf);
+        };
+    }
+
+    public isRestoringPosition(leaf: WorkspaceLeaf): boolean {
+        return this.positionRestores.has(leaf);
+    }
+
     private skipViewUpdate = false;
 
     private cursorUpdateHandlers: Set<

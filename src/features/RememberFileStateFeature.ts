@@ -326,6 +326,7 @@ export class RememberFileStateFeature implements Feature {
                         const check = (state.popstate || restored) && typeof scroll === "number" && scroll > 0
                             ? watchRestoredScroll(this, path, scroll, scrollChecks)
                             : null;
+                        const finish = plugin.events.beginPositionRestore(this);
                         try {
                             await original.call(this, state, ephemeral);
                             check?.schedule();
@@ -333,6 +334,8 @@ export class RememberFileStateFeature implements Feature {
                             check?.cancel();
                             if (pendingTargets.get(this) === target) pendingTargets.delete(this);
                             throw error;
+                        } finally {
+                            finish();
                         }
                     };
                 },
@@ -346,6 +349,7 @@ export class RememberFileStateFeature implements Feature {
                         const background = options?.active === false || supplied?.focus === false;
                         const opening = { file, checkScroll: !!state && !background };
                         restoring.set(this, opening);
+                        const finish = plugin.events.beginPositionRestore(this);
                         try {
                             // Desktop Obsidian forces focus for eState.cursor, even with focus: false.
                             if (state && background) {
@@ -366,6 +370,7 @@ export class RememberFileStateFeature implements Feature {
                                 } : options);
                             }
                         } finally {
+                            finish();
                             if (restoring.get(this) === opening) restoring.delete(this);
                         }
                     };
@@ -776,18 +781,23 @@ export class RememberFileStateFeature implements Feature {
         }
 
         if (view instanceof MarkdownView && view.getMode() === "source" && (scroll != null || cursor)) {
-            if (this.plugin.settings.restoreScrollMode === "both") {
-                if (cursor) restoreSelection(view.editor, cursor);
-                if (scroll != null) view.setEphemeralState({ scroll });
-            } else if (cursor && this.plugin.settings.restoreScrollMode === "cursor") {
-                // Preserve focus in the navigator and avoid replaying a stale selection on quick switches.
-                view.editor.setSelection(cursor.from, cursor.to);
-                view.editor.scrollIntoView(cursor, true);
-            } else {
-                view.setEphemeralState({ scroll });
-                window.setTimeout(() => {
+            const finish = this.plugin.events.beginPositionRestore(view.leaf);
+            try {
+                if (this.plugin.settings.restoreScrollMode === "both") {
+                    if (cursor) restoreSelection(view.editor, cursor);
+                    if (scroll != null) view.setEphemeralState({ scroll });
+                } else if (cursor && this.plugin.settings.restoreScrollMode === "cursor") {
+                    // Preserve focus in the navigator and avoid replaying a stale selection on quick switches.
+                    view.editor.setSelection(cursor.from, cursor.to);
+                    view.editor.scrollIntoView(cursor, true);
+                } else {
                     view.setEphemeralState({ scroll });
-                }, this.plugin.settings.restoreScrollDelay);
+                    window.setTimeout(() => {
+                        view.setEphemeralState({ scroll });
+                    }, this.plugin.settings.restoreScrollDelay);
+                }
+            } finally {
+                finish();
             }
         } else if (scrollTop) {
             const scroller = this.getScroller(view);

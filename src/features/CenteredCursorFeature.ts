@@ -97,6 +97,7 @@ export class CenteredCursorFeature implements Feature {
 
     private recentMouseUp = false;
     private animationFrame = 0;
+    private generation = 0;
     private scrollLastEvent = 0;
 
     private cachedScrollDOM: HTMLElement | null = null;
@@ -111,15 +112,25 @@ export class CenteredCursorFeature implements Feature {
         this.plugin.events.onKeyDown(this.keyDownHandler.bind(this));
         this.plugin.events.onMouseUp(this.mouseUpHandler.bind(this));
         this.plugin.events.onCursorUpdate(this.cursorUpdateHandler.bind(this));
+        this.plugin.events.onFileOpen(this.leafChangeHandler.bind(this));
         this.plugin.events.onLeafChange(this.leafChangeHandler.bind(this));
         this.plugin.events.onResize(this.resizeHandler.bind(this));
     }
 
     public onunload(): void {
+        this.cancelCentering();
+    }
+
+    private cancelCentering(): void {
+        // CodeMirror measurements can outlive the file that requested them.
+        this.generation++;
         window.cancelAnimationFrame(this.animationFrame);
+        this.animationFrame = 0;
+        this.scrollLastEvent = 0;
     }
 
     private leafChangeHandler(): void {
+        this.cancelCentering();
         this.invalidateCache();
     }
 
@@ -176,7 +187,17 @@ export class CenteredCursorFeature implements Feature {
         if (!this.plugin.settings.followCursorEnabled) return;
 
         const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
-        if (!view) return;
+        if (!view || view.editor !== editor) return;
+        if (this.plugin.events.isRestoringPosition(view.leaf)) {
+            this.cancelCentering();
+            return;
+        }
+        const generation = this.generation;
+        const file = view.file;
+        const isCurrent = () =>
+            generation === this.generation &&
+            view.file === file &&
+            !this.plugin.events.isRestoringPosition(view.leaf);
 
         const now = performance.now();
         const deltaTime = now - this.scrollLastEvent;
@@ -186,11 +207,9 @@ export class CenteredCursorFeature implements Feature {
 
         editor.cm.requestMeasure({
             key: "followcursor",
-            read: (_view) => {
-                return this.measureCursorPosition(editor);
-            },
+            read: () => isCurrent() ? this.measureCursorPosition(editor) : null,
             write: (measure, _view) => {
-                if (!measure) return;
+                if (!measure || !isCurrent()) return;
 
                 const { signedGoalDistance, goal, isTable } = measure;
 
@@ -209,12 +228,12 @@ export class CenteredCursorFeature implements Feature {
                     );
 
                     if (steps > 1 || !Platform.isMobile || getVimCursor(editor) === null) {
-                        this.animate(editor, goal, signedGoalDistance / steps, steps);
+                        this.animate(editor, goal, signedGoalDistance / steps, steps, isCurrent);
                         return;
                     }
                 }
 
-                this.animate(editor, goal, signedGoalDistance, 1);
+                this.animate(editor, goal, signedGoalDistance, 1, isCurrent);
             },
         });
     }
@@ -243,7 +262,8 @@ export class CenteredCursorFeature implements Feature {
             const cursorOffset = lineStartOffset + cursorCoord.ch;
 
             const cursorCoords = editor.cm.coordsAtPos(cursorOffset);
-            cursorRelativeTop = cursorCoords?.top || 0;
+            if (!cursorCoords) return null;
+            cursorRelativeTop = cursorCoords.top;
         }
 
         cursorRelativeTop -= scrollDOMRect.top - editor.cm.defaultLineHeight;
@@ -273,12 +293,18 @@ export class CenteredCursorFeature implements Feature {
         return this.cachedScrollDOMRect;
     }
 
-    private animate(editor: Editor, goal: number, stepSize: number, step: number): void {
-        if (step <= 0) return;
+    private animate(
+        editor: Editor,
+        goal: number,
+        stepSize: number,
+        step: number,
+        isCurrent: () => boolean,
+    ): void {
+        if (step <= 0 || !isCurrent()) return;
 
         editor.scrollTo(null, goal - stepSize * (step - 1));
         this.animationFrame = window.requestAnimationFrame(() =>
-            this.animate(editor, goal, stepSize, step - 1),
+            this.animate(editor, goal, stepSize, step - 1, isCurrent),
         );
     }
 
