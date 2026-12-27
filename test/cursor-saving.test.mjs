@@ -10,7 +10,9 @@ class WorkspaceLeaf {
     openFile(...args) { return this.onOpen?.(...args); }
     setViewState(...args) { return this.onState?.(...args); }
 }
-class FileView {}
+class FileView {
+    containerEl = { isConnected: true, querySelector: () => null, closest: () => this.containerEl };
+}
 class MarkdownView extends FileView {}
 const obsidian = {
     WorkspaceLeaf, FileView, MarkdownView,
@@ -50,7 +52,7 @@ async function setup(t) {
     const events = {
         onCursorUpdate: fn => { update = fn; },
         isRestoringPosition: () => leaf.restoring,
-        onLayoutReady() {}, onScroll() {}, onMouseUp() {}, onFileOpen(fn) { this.open = fn; },
+        onLayoutReady() {}, onScroll(fn) { this.scroll = fn; }, onMouseUp(fn) { this.mouse = fn; }, onFileOpen(fn) { this.open = fn; },
         onFileDelete(fn) { this.remove = fn; }, onFileRename(fn) { this.rename = fn; },
     };
     const settings = { restoreScrollMode: "both", restoreScrollFilePath: "positions.json", restoreScrollLimit: 100, restoreScrollFileEnabled: true };
@@ -338,4 +340,55 @@ test("rejected navigation releases both hooks and propagates the original error"
     assert.equal(finish.mock.callCount(), 2);
     assert.equal(feature.restoring.has(leaf), false);
     assert.equal(feature.pendingTargets.has(leaf), false);
+});
+
+test("one loading pane cannot block another pane's cursor saves, and navigation cancels retries", async t => {
+    const { feature, events, move } = await setup(t);
+    const frames = new Map();
+    const previous = globalThis.window;
+    globalThis.window = {
+        requestAnimationFrame(fn) { frames.set(1, fn); return 1; },
+        cancelAnimationFrame(id) { frames.delete(id); },
+    };
+    t.after(() => { globalThis.window = previous; });
+    const slow = makeTab({ children: [] }, { path: "slow.md" });
+    slow.working = true;
+    feature.plugin.app.workspace.getActiveFileView = () => slow.view;
+    feature.restoreFileState = t.mock.fn();
+    events.open(slow.view.file);
+    assert.equal(frames.size, 1);
+    move(7);
+    assert.equal(feature.ephemeralStates["A.md"].cursor.from.ch, 7);
+    await slow.setViewState({ type: "empty" });
+    assert.equal(frames.size, 0);
+    assert.equal(feature.restoreFileState.mock.callCount(), 0);
+});
+
+test("one scroll burst saves both panes without rescans or stale saves after tab reuse", async t => {
+    const { feature, events } = await setup(t);
+    const workspace = feature.plugin.app.workspace;
+    const root = { children: [] };
+    const file = { path: "shared.md" };
+    const panes = [3, 8].map(scroll => {
+        const split = { parentSplit: root, children: [] };
+        root.children.push(split);
+        const leaf = makeTab(split, file);
+        leaf.width = 500;
+        leaf.view.editor = { cm: { scrollDOM: { scrollTop: scroll * 20 } } };
+        leaf.view.getEphemeralState = () => ({ scroll, cursor: { from: {}, to: {} } });
+        return leaf;
+    });
+    workspace.rootSplit = { containerEl: { contains: () => true } };
+    workspace.iterateRootLeaves = t.mock.fn(fn => panes.forEach(fn));
+    feature.layoutReadyHandler();
+    events.scroll({ target: panes[0].view.containerEl });
+    events.mouse({ target: panes[1].view.containerEl });
+    feature.storeStateDebounced.run();
+    assert.equal(feature.ephemeralStates["shared.md"].scroll, 3);
+    assert.equal(feature.ephemeralStates["shared.md#1"].scroll, 8);
+    events.scroll({ target: panes[0].view.containerEl });
+    panes[0].view.file = { path: "replacement.md" };
+    feature.storeStateDebounced.run();
+    assert.equal(feature.ephemeralStates["replacement.md"], undefined);
+    assert.equal(workspace.iterateRootLeaves.mock.callCount(), 1);
 });

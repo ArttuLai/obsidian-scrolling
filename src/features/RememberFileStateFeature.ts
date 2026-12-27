@@ -228,11 +228,10 @@ export class RememberFileStateFeature implements Feature {
     private dirty = false;
     private writeQueue = Promise.resolve();
 
-    // Number of files that are currently opening.
-    // If atleast one file is opening, no file states will be saved.
-    private numOpeningFiles = 0;
-
-    private storeStateDebounced!: Debouncer<[HTMLElement], void>;
+    private readonly restoreFrames = new Map<WorkspaceLeaf, number>();
+    private readonly pendingSaves = new Map<FileView, TFile>();
+    private readonly viewsByContainer = new WeakMap<Element, FileView>();
+    private storeStateDebounced!: Debouncer<[], void>;
     private writeStatesFileDebounced!: Debouncer<[], void>;
 
     private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
@@ -265,7 +264,7 @@ export class RememberFileStateFeature implements Feature {
 
     private initializeDebouncers(): void {
         this.storeStateDebounced = debounce(
-            this.storeFileState.bind(this),
+            this.flushPendingSaves.bind(this),
             this.STORE_INTERVAL,
             false,
         );
@@ -279,8 +278,8 @@ export class RememberFileStateFeature implements Feature {
 
     private registerEvents(): void {
         const { events } = this.plugin;
-        events.onScroll(this.scrollHandler.bind(this));
-        events.onMouseUp(this.mouseUpHandler.bind(this));
+        events.onScroll(this.queuePositionSave.bind(this));
+        events.onMouseUp(this.queuePositionSave.bind(this));
         events.onFileOpen(this.fileOpenHandler.bind(this));
         events.onFileDelete(this.fileDeleteHandler.bind(this));
         events.onFileRename(this.fileRenameHandler.bind(this));
@@ -321,6 +320,7 @@ export class RememberFileStateFeature implements Feature {
         pendingTargets.delete(leaf);
         const path = state.state?.file;
         if (openFiles.get(leaf)?.path !== path) openFiles.delete(leaf);
+        this.cancelRestoreFrame(leaf);
 
         // Capture the preference before openLinkText clears its flag.
         const skipLink = events.isOpeningWithLink && !settings.restoreScrollFileLink;
@@ -384,6 +384,7 @@ export class RememberFileStateFeature implements Feature {
 
     onunload(): void {
         this.storeStateDebounced.run();
+        for (const leaf of this.restoreFrames.keys()) this.cancelRestoreFrame(leaf);
         this.writeStatesFileDebounced.cancel();
         const vault = this.plugin.app.vault as VaultWithFlush;
         const flush = this.writeStatesFile();
@@ -557,21 +558,36 @@ export class RememberFileStateFeature implements Feature {
         };
     }
 
-    /**
-     * On scroll event.
-     * Capture the final viewport after a burst of scrolling.
-     */
-    private scrollHandler(event: Event): void {
-        if (!this.workspaceInitialized || this.numOpeningFiles > 0) return;
+    // Scroll and mouse events can come from an inactive pane. Resolve the owning
+    // view once per container, including tabs created without a file-open event.
+    private queuePositionSave(event: Event): void {
+        if (!this.workspaceInitialized) return;
+        const container = (event.target as Element | null)?.closest?.(".workspace-leaf-content");
+        const workspace = this.plugin.app.workspace;
+        if (!container || !workspace.rootSplit.containerEl.contains(container)) return;
 
-        this.storeStateDebounced(event.target as HTMLElement);
+        let view = this.viewsByContainer.get(container);
+        if (!view || view.leaf.view !== view) {
+            workspace.iterateRootLeaves((leaf) => {
+                if (leaf.view instanceof FileView && leaf.view.containerEl === container) {
+                    view = leaf.view;
+                    this.viewsByContainer.set(container, view);
+                    return true;
+                }
+            });
+        }
+        if (!view?.file || view.leaf.view !== view || this.restoreFrames.has(view.leaf)) return;
+        this.pendingSaves.set(view, view.file);
+        this.storeStateDebounced();
     }
 
-    /**
-     * On mouse up event.
-     */
-    private mouseUpHandler(event: MouseEvent) {
-        this.storeStateDebounced(event.target as HTMLElement);
+    private flushPendingSaves(): void {
+        for (const [view, file] of this.pendingSaves) {
+            if (view.leaf.view === view && view.file === file && view.leaf.width && view.containerEl.isConnected) {
+                this.storeFileState(view);
+            }
+        }
+        this.pendingSaves.clear();
     }
 
     /**
@@ -585,12 +601,12 @@ export class RememberFileStateFeature implements Feature {
         const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
         if (
             !view || view.editor !== editor || view.getMode() !== "source" ||
-            view.leaf.working || this.plugin.events.isRestoringPosition(view.leaf)
+            this.plugin.events.isRestoringPosition(view.leaf)
         ) return;
 
         // A keyboard switch can reuse this editor before the scroll debounce fires.
         // Capture the selection now and debounce only the disk write.
-        this.storeFileState(view);
+        this.storeFileState(view, true);
     }
 
     private getOpeningState(leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
@@ -629,16 +645,13 @@ export class RememberFileStateFeature implements Feature {
         // Obsidian also fires file-open when the user selects an existing tab.
         const sameVisit = this.openFiles.get(fileLeaf) === file;
         this.openFiles.set(fileLeaf, file);
+        this.viewsByContainer.set(fileLeaf.view.containerEl, fileLeaf.view);
         const targeted = this.pendingTargets.get(fileLeaf)?.path === file.path;
         if (targeted) this.pendingTargets.delete(fileLeaf);
         if (sameVisit || targeted || this.restoring.get(fileLeaf)?.file === file) return;
         if (this.plugin.settings.restoreScrollInitialOnly || this.plugin.settings.restoreScrollMode === "top") return;
 
-        // Do not restore if heading link/search is used.
-        // BUG: is-flashing might be still active on an element in the previous view
-        // NOTE: can be avoided by hooking into WorkspaceLeaf.setViewState directly
-        const headingLinkUsed = this.plugin.app.workspace.containerEl.querySelector(".is-flashing");
-        if (headingLinkUsed) return;
+        this.cancelRestoreFrame(fileLeaf);
 
         // Do not restore if any link was used and links are disabled.
         if (this.plugin.events.isOpeningWithLink && !this.plugin.settings.restoreScrollFileLink)
@@ -646,32 +659,26 @@ export class RememberFileStateFeature implements Feature {
 
         if (this.isFileOpenInSibling(fileLeaf, file)) return;
 
-        // Must be reset in iter!
-        this.numOpeningFiles += 1;
-
-        // Restore state as soon as file finished loading.
-        let numFrames = 0;
-        const MAX_ATTEMPTS = 100;
-        const iter = () => {
-            // Check again if heading link/search was used, in case file loads slowly.
-            const headingLinkUsed =
-                this.plugin.app.workspace.containerEl.querySelector(".is-flashing");
-            if (headingLinkUsed || fileLeaf.view.file !== file) {
-                this.numOpeningFiles -= 1;
+        const view = fileLeaf.view;
+        let remaining = 100;
+        const restoreWhenReady = () => {
+            this.restoreFrames.delete(fileLeaf);
+            if (fileLeaf.view !== view || view.file !== file || !view.containerEl.isConnected) return;
+            if (view.containerEl.querySelector(".is-flashing")) return;
+            if (fileLeaf.working && remaining-- > 0) {
+                this.restoreFrames.set(fileLeaf, window.requestAnimationFrame(restoreWhenReady));
                 return;
             }
-
-            if (fileLeaf.working && numFrames++ < MAX_ATTEMPTS) {
-                window.requestAnimationFrame(iter);
-            } else {
-                this.restoreFileState(fileLeaf.view);
-
-                // File is opened and does not prohibit state saving anymore.
-                // Maybe add some edge case handling.
-                this.numOpeningFiles -= 1;
-            }
+            this.restoreFileState(view);
         };
-        iter();
+        restoreWhenReady();
+    }
+
+    private cancelRestoreFrame(leaf: WorkspaceLeaf): void {
+        const frame = this.restoreFrames.get(leaf);
+        if (frame === undefined) return;
+        window.cancelAnimationFrame(frame);
+        this.restoreFrames.delete(leaf);
     }
 
     /**
@@ -683,6 +690,7 @@ export class RememberFileStateFeature implements Feature {
         this.plugin.app.workspace.iterateRootLeaves((leaf) => {
             if (!(leaf.view instanceof FileView) || !leaf.view.file) return;
             this.openFiles.set(leaf, leaf.view.file);
+            this.viewsByContainer.set(leaf.view.containerEl, leaf.view);
             if (!this.workspaceInitialized) this.restoreFileState(leaf.view);
         });
 
@@ -938,29 +946,10 @@ export class RememberFileStateFeature implements Feature {
      * Checks and saves current scroll & cursor position in state cache.
      * Discards old states if number of stored states is limited.
      */
-    private storeFileState(source: Element | MarkdownView): void {
+    private storeFileState(view: FileView, fromCursor = false): void {
         const mode = this.plugin.settings.restoreScrollMode;
         if (mode === "top" || mode === "bottom") return;
-
-        if (!this.workspaceInitialized || this.numOpeningFiles > 0) return;
-
-        // Cursor events already identify the view. Scroll events can come from any pane.
-        let view: FileView = null;
-        if (source instanceof MarkdownView) {
-            view = source;
-        } else {
-            this.plugin.app.workspace.iterateRootLeaves((leaf) => {
-                if (
-                    !leaf.working &&
-                    leaf.width &&
-                    leaf.view instanceof FileView &&
-                    leaf.view.containerEl.contains(source)
-                ) {
-                    view = leaf.view;
-                }
-            });
-        }
-        if (!view?.file) return;
+        if (!this.workspaceInitialized || !view.file || view.leaf.working || this.restoreFrames.has(view.leaf)) return;
 
         const fileId = this.getFileId(view.leaf, view.file);
 
@@ -977,7 +966,7 @@ export class RememberFileStateFeature implements Feature {
 
             // Before the first scroll, a ready editor can have a cursor but no scroll field.
             // Keep ignoring incomplete state from scroll events during file loading.
-            const position = scroll ?? (source instanceof MarkdownView && scrollTop === 0 ? 0 : undefined);
+            const position = scroll ?? (fromCursor && scrollTop === 0 ? 0 : undefined);
             if (!cursor || position === undefined) return;
 
             next = { timestamp, cursor, scroll: position, scrollTop };
