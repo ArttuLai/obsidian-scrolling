@@ -235,7 +235,7 @@ export class RememberFileStateFeature implements Feature {
     private storeStateDebounced!: Debouncer<[HTMLElement], void>;
     private writeStatesFileDebounced!: Debouncer<[], void>;
 
-    private openLeafIds = new Set();
+    private readonly openFiles = new WeakMap<WorkspaceLeaf, TFile>();
 
     private workspaceInitialized: boolean;
 
@@ -268,7 +268,7 @@ export class RememberFileStateFeature implements Feature {
         // Supply both positions during ordinary note switches, before the file-open retry loop.
         const getOpeningState = (leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) =>
             this.getOpeningState(leaf, file, options);
-        const { restoring, pendingTargets } = this;
+        const { restoring, pendingTargets, openFiles } = this;
         plugin.register(
             around(WorkspaceLeaf.prototype, {
                 setViewState(original) {
@@ -282,6 +282,8 @@ export class RememberFileStateFeature implements Feature {
                         // transition instead of clearing it when the promise settles.
                         pendingTargets.delete(this);
                         const path = state.state?.file;
+                        // Reusing a tab (including clearing it) ends its previous visit.
+                        if (openFiles.get(this)?.path !== path) openFiles.delete(this);
                         // Capture the preference while openLinkText is still in progress.
                         // Its flag may already be cleared when file-open arrives.
                         const skipLink = plugin.events.isOpeningWithLink &&
@@ -598,25 +600,23 @@ export class RememberFileStateFeature implements Feature {
 
         const { cursor, scroll } = this.ephemeralStates[this.getFileId(leaf, file)] ?? {};
         if (!cursor || scroll == null) return;
-        if (leaf.parentSplit.children.some((other) =>
-            other instanceof WorkspaceLeaf && other.view instanceof FileView && other.view.file === file
-        )) return;
+        if (this.isFileOpenInSibling(leaf, file)) return;
 
         return { cursor, scroll };
     }
 
-    /**
-     * On file open.
-     * Restores file state of the opened file.
-     * Does not restore on initial load.
-     * Does not restore if the same file is opened in the same split already.
-     * Does not restore if heading link is used or links are disabled and any link is used.
-     * Might break if the same file is opened twice in different tabs simultaneously .
-     */
     private fileOpenHandler(file: TFile | null): void {
-        // Do not restore on initial load. Responsiblity of layoutReadyHandler.
-        if (!this.workspaceInitialized) return;
-        if (this.plugin.settings.restoreScrollInitialOnly) return;
+        if (!this.workspaceInitialized || !file) return;
+        const fileLeaf = this.plugin.app.workspace.getActiveFileView()?.leaf as FileLeaf;
+        if (fileLeaf?.view.file !== file) return;
+
+        // Obsidian also fires file-open when the user selects an existing tab.
+        const sameVisit = this.openFiles.get(fileLeaf) === file;
+        this.openFiles.set(fileLeaf, file);
+        const targeted = this.pendingTargets.get(fileLeaf)?.path === file.path;
+        if (targeted) this.pendingTargets.delete(fileLeaf);
+        if (sameVisit || targeted || this.restoring.get(fileLeaf)?.file === file) return;
+        if (this.plugin.settings.restoreScrollInitialOnly || this.plugin.settings.restoreScrollMode === "top") return;
 
         // Do not restore if heading link/search is used.
         // BUG: is-flashing might be still active on an element in the previous view
@@ -628,33 +628,7 @@ export class RememberFileStateFeature implements Feature {
         if (this.plugin.events.isOpeningWithLink && !this.plugin.settings.restoreScrollFileLink)
             return;
 
-        // Mode top means feature is disabled.
-        if (this.plugin.settings.restoreScrollMode === "top") return;
-
-        // Get the currently opened leaf
-        let fileLeaf = (this.plugin.app.workspace.getActiveFileView()?.leaf as FileLeaf) || null;
-        if (!file || !fileLeaf || fileLeaf.view.file !== file) return;
-
-        // File-open event is invoked on switching tabs!
-        // This keeps track of all currently opened leafs.
-        // Might make the isFileOpenedInSplit redundant.
-        let isOpened = this.openLeafIds.has(this.getFileId(fileLeaf, file));
-        this.openLeafIds.clear();
-        this.plugin.app.workspace.iterateRootLeaves((leaf) => {
-            if (leaf.view instanceof FileView && leaf.view.file) {
-                this.openLeafIds.add(this.getFileId(leaf, leaf.view.file));
-            }
-        });
-        if (isOpened) return;
-
-        // Check whether the same file is already opened in other tab of the same split.
-        if (this.isFileOpenedInSplit(fileLeaf)) return;
-
-        // Respect explicit destinations and links for which restoration was disabled.
-        if (this.pendingTargets.get(fileLeaf)?.path === file.path || this.restoring.get(fileLeaf)?.file === file) {
-            this.pendingTargets.delete(fileLeaf);
-            return;
-        }
+        if (this.isFileOpenInSibling(fileLeaf, file)) return;
 
         // Must be reset in iter!
         this.numOpeningFiles += 1;
@@ -671,7 +645,7 @@ export class RememberFileStateFeature implements Feature {
                 return;
             }
 
-            if (fileLeaf && fileLeaf.working && numFrames++ < MAX_ATTEMPTS) {
+            if (fileLeaf.working && numFrames++ < MAX_ATTEMPTS) {
                 window.requestAnimationFrame(iter);
             } else {
                 this.restoreFileState(fileLeaf.view);
@@ -689,13 +663,11 @@ export class RememberFileStateFeature implements Feature {
      * Restores visible leaves across all splits.
      */
     private layoutReadyHandler() {
-        // Skip if plugin is reloaded.
-        if (this.workspaceInitialized) return;
-
+        // Seed existing tabs once, including on reload, without moving them on reload.
         this.plugin.app.workspace.iterateRootLeaves((leaf) => {
-            if (leaf.view instanceof FileView) {
-                this.restoreFileState(leaf.view);
-            }
+            if (!(leaf.view instanceof FileView) || !leaf.view.file) return;
+            this.openFiles.set(leaf, leaf.view.file);
+            if (!this.workspaceInitialized) this.restoreFileState(leaf.view);
         });
 
         // Mark as initialized, because Workspace.layoutReady is set to true too early.
@@ -732,24 +704,14 @@ export class RememberFileStateFeature implements Feature {
         return this.plugin.manifest.dir + "/scrolling-positions.json";
     }
 
-    /**
-     * Checks whether the file of the specified leaf is already opened in a different tab of the same split.
-     */
-    private isFileOpenedInSplit(leaf: WorkspaceLeaf): boolean {
-        if (!(leaf.view instanceof FileView)) return false;
-
-        for (let sibling of leaf.parentSplit.children) {
-            if (
-                !(sibling instanceof WorkspaceLeaf) ||
-                !(sibling.view instanceof FileView) ||
-                sibling.view === leaf.view
-            ) {
-                continue;
-            }
-            if (leaf.view.file.path == sibling.view.file.path) return true;
-        }
-
-        return false;
+    // Tabs in the same split share a cache key. Other splits have independent positions.
+    private isFileOpenInSibling(leaf: WorkspaceLeaf, file: TFile): boolean {
+        return leaf.parentSplit?.children.some((other) =>
+            other !== leaf &&
+            other instanceof WorkspaceLeaf &&
+            other.view instanceof FileView &&
+            other.view.file === file
+        ) ?? false;
     }
 
     /**

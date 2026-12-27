@@ -7,9 +7,10 @@ import { readFileSync } from "node:fs";
 // Load the real feature with a small stand-in for the desktop-only Obsidian runtime.
 const require = createRequire(import.meta.url);
 class WorkspaceLeaf { openFile() {} setViewState() {} }
-class MarkdownView {}
+class FileView {}
+class MarkdownView extends FileView {}
 const obsidian = {
-    WorkspaceLeaf, MarkdownView,
+    WorkspaceLeaf, FileView, MarkdownView,
     Notice: class {},
     // Advance debounced operations explicitly so tests never depend on real timers.
     debounce(fn) {
@@ -46,7 +47,7 @@ async function setup(t) {
     const events = {
         onCursorUpdate: fn => { update = fn; },
         isRestoringPosition: () => leaf.restoring,
-        onLayoutReady() {}, onScroll() {}, onMouseUp() {}, onFileOpen() {},
+        onLayoutReady() {}, onScroll() {}, onMouseUp() {}, onFileOpen(fn) { this.open = fn; },
         onFileDelete(fn) { this.remove = fn; }, onFileRename(fn) { this.rename = fn; },
     };
     const settings = { restoreScrollMode: "both", restoreScrollFilePath: "positions.json", restoreScrollLimit: 100, restoreScrollFileEnabled: true };
@@ -228,4 +229,63 @@ test("a failed write disables storage without losing unsaved changes", async t =
     feature.settings.items.find(i => i.control.key === "restoreScrollFileEnabled").onChange(true);
     await feature.writeStatesFileDebounced.run();
     assert.equal(JSON.parse(write.mock.calls[1].arguments[1])["A.md"].cursor.from.ch, 5);
+});
+
+function makeTab(split, file) {
+    const leaf = new WorkspaceLeaf();
+    leaf.parentSplit = split;
+    leaf.view = Object.assign(new MarkdownView(), { leaf, file, getMode: () => "source" });
+    split.children.push(leaf);
+    return leaf;
+}
+
+test("early and fallback restoration skip sibling duplicates but allow independent splits", async t => {
+    const { feature, events } = await setup(t);
+    const workspace = feature.plugin.app.workspace;
+    const root = { children: [] };
+    const left = { parentSplit: root, children: [] };
+    const right = { parentSplit: root, children: [] };
+    root.children.push(left, right);
+    const file = { path: "A.md", extension: "md" };
+    const other = { path: "B.md", extension: "md" };
+    makeTab(left, file);
+    const sibling = makeTab(left, other);
+    const separate = makeTab(right, other);
+    feature.ephemeralStates = {
+        "A.md": { scroll: 5, cursor: {} },
+        "A.md#1": { scroll: 17, cursor: {} },
+    };
+    assert.equal(feature.getOpeningState(sibling, file), undefined);
+    assert.equal(feature.getOpeningState(separate, file).scroll, 17);
+
+    workspace.containerEl = { querySelector: () => null };
+    feature.restoreFileState = t.mock.fn();
+    for (const leaf of [sibling, separate]) {
+        workspace.getActiveFileView = () => leaf.view;
+        leaf.view.file = file;
+        events.open(file);
+    }
+    assert.equal(feature.restoreFileState.mock.callCount(), 1);
+    assert.equal(feature.restoreFileState.mock.calls[0].arguments[0], separate.view);
+});
+
+test("tab switches avoid rescans and reopening after an empty tab starts a new visit", async t => {
+    const { feature, events } = await setup(t);
+    const workspace = feature.plugin.app.workspace;
+    const split = { children: [] };
+    const a = makeTab(split, { path: "A.md" });
+    const b = makeTab(split, { path: "B.md" });
+    workspace.containerEl = { querySelector: () => null };
+    workspace.iterateRootLeaves = t.mock.fn(fn => split.children.forEach(fn));
+    feature.restoreFileState = t.mock.fn();
+    feature.layoutReadyHandler();
+    for (const leaf of [a, b, a]) {
+        workspace.getActiveFileView = () => leaf.view;
+        events.open(leaf.view.file);
+    }
+    assert.equal(feature.restoreFileState.mock.callCount(), 0);
+    await a.setViewState({ type: "empty" });
+    events.open(a.view.file);
+    assert.equal(feature.restoreFileState.mock.callCount(), 1);
+    assert.equal(workspace.iterateRootLeaves.mock.callCount(), 1);
 });
