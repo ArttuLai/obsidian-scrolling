@@ -35,7 +35,7 @@ async function setup(t) {
         onCursorUpdate: fn => { update = fn; },
         isRestoringPosition: () => leaf.restoring,
         onLayoutReady() {}, onScroll() {}, onMouseUp() {}, onFileOpen() {},
-        onFileDelete() {}, onFileRename() {},
+        onFileDelete() {}, onFileRename(fn) { this.rename = fn; },
     };
     const settings = { restoreScrollMode: "both", restoreScrollFilePath: "positions.json", restoreScrollLimit: 100 };
     feature.loadStatesFile = async () => {};
@@ -44,7 +44,7 @@ async function setup(t) {
         settings, events, register: cleanup => t.after(cleanup),
         app: { workspace: { layoutReady: true, getActiveViewOfType: () => view } },
     });
-    return { feature, view, settings, move(from, to = from, vim = false) {
+    return { feature, view, settings, events, move(from, to = from, vim = false) {
         view.state = { cursor: { from: { line: 0, ch: from }, to: { line: 0, ch: to } } };
         update(editor, false, vim);
     } };
@@ -79,4 +79,48 @@ test("Vim transitions, restoration, loading, sidebar previews and disabled savin
     move(5);
     assert.deepEqual(feature.ephemeralStates, {});
     assert.equal(feature.writeStatesFile.mock.callCount(), 0);
+});
+
+for (const keepOldest of [false, true]) {
+    test(`limit retains the ${keepOldest ? "oldest" : "newest"} timestamps and accepts cursor updates`, async t => {
+        const { feature, settings, view, move } = await setup(t);
+        settings.restoreScrollLimit = 2;
+        settings.restoreScrollAge = keepOldest;
+        t.mock.method(Date, "now", () => 30);
+        feature.ephemeralStates = { "B.md": { timestamp: 20 }, "A.md": { timestamp: 10 } };
+        view.file = { path: "C.md" };
+        move(3);
+        assert.deepEqual(Object.keys(feature.ephemeralStates).sort(),
+            keepOldest ? ["A.md", "B.md"] : ["B.md", "C.md"]);
+        view.file = { path: "B.md" };
+        move(7);
+        assert.equal(feature.ephemeralStates["B.md"].cursor.from.ch, 7);
+        assert.equal(feature.getNumEphemeralStates(), 2);
+    });
+}
+
+test("unlimited cache honors a reduced limit on the next cursor-only update", async t => {
+    const { feature, settings, view, move } = await setup(t);
+    let now = 1;
+    t.mock.method(Date, "now", () => now++);
+    settings.restoreScrollLimit = -1;
+    move(1);
+    view.file = { path: "B.md" };
+    move(2);
+    assert.equal(feature.getNumEphemeralStates(), 2);
+    settings.restoreScrollLimit = 1;
+    move(3);
+    assert.deepEqual(Object.keys(feature.ephemeralStates), ["B.md"]);
+    assert.equal(feature.ephemeralStates["B.md"].cursor.from.ch, 3);
+});
+
+test("renaming an uncached note cannot introduce an undefined entry during eviction", async t => {
+    const { feature, settings, events, view, move } = await setup(t);
+    settings.restoreScrollLimit = 1;
+    move(1);
+    events.rename({ path: "renamed.md" }, "missing.md");
+    assert.equal(feature.getNumEphemeralStates(), 1);
+    view.file = { path: "B.md" };
+    move(2);
+    assert.equal(feature.getNumEphemeralStates(), 1);
 });

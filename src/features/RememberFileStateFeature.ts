@@ -209,6 +209,7 @@ export class RememberFileStateFeature implements Feature {
     private plugin!: ScrollingPlugin;
 
     private ephemeralStates: Record<string, EphemeralState> = {};
+    private checkedLimit?: number;
 
     // Number of files that are currently opening.
     // If atleast one file is opening, no file states will be saved.
@@ -368,6 +369,7 @@ export class RememberFileStateFeature implements Feature {
             const data = await this.plugin.app.vault.adapter.read(filePath);
             if (data) {
                 this.ephemeralStates = JSON.parse(data);
+                this.checkedLimit = undefined;
             } else {
                 this.ephemeralStates = {};
             }
@@ -690,6 +692,7 @@ export class RememberFileStateFeature implements Feature {
      * Do not confuse with renameStatesFile.
      */
     private fileRenameHandler(file: TAbstractFile, old: string): void {
+        if (!this.ephemeralStates[old]) return;
         this.ephemeralStates[file.path] = this.ephemeralStates[old];
         delete this.ephemeralStates[old];
     }
@@ -971,55 +974,24 @@ export class RememberFileStateFeature implements Feature {
             this.ephemeralStates[fileId] = { timestamp, scrollTop };
         }
 
-        // Updating a cursor cannot grow the cache. Avoid enumerating it on every key.
-        if (source instanceof MarkdownView && existing) return true;
-        if (this.plugin.settings.restoreScrollAge) {
-            this.discardNewStates();
-        } else {
-            this.discardOldStates();
-        }
+        // Rechecking an unchanged limit on every cursor or scroll update would
+        // enumerate the entire cache even though its size cannot have grown.
+        const limit = this.plugin.settings.restoreScrollLimit;
+        if (!existing || this.checkedLimit !== limit) this.enforceStateLimit(limit);
         return true;
     }
 
-    /**
-     * Limits the number of stored file states by timestamp and discards the oldest.
-     */
-    private discardOldStates() {
+    private enforceStateLimit(limit: number): void {
+        this.checkedLimit = limit;
+        if (limit <= 0) return;
+
         const entries = Object.entries(this.ephemeralStates);
-        if (
-            this.plugin.settings.restoreScrollLimit <= 0 ||
-            entries.length <= this.plugin.settings.restoreScrollLimit
-        )
-            return;
+        if (entries.length <= limit) return;
 
-        entries.sort(([, a], [, b]) => b.timestamp - a.timestamp);
-
-        this.ephemeralStates = Object.fromEntries(
-            entries.slice(0, this.plugin.settings.restoreScrollLimit),
+        const keepOldest = this.plugin.settings.restoreScrollAge;
+        entries.sort(([, a], [, b]) =>
+            keepOldest ? a.timestamp - b.timestamp : b.timestamp - a.timestamp,
         );
-    }
-
-    /**
-     * Limits the number of stored file states by timestamp and discards the newest.
-     * but will allow existing file states to be updated.
-     */
-    private discardNewStates() {
-        const entries = Object.entries(this.ephemeralStates);
-        const limit = this.plugin.settings.restoreScrollLimit;
-
-        if (limit <= 0 || entries.length <= limit) return;
-
-        entries.sort(([, a], [, b]) => a.timestamp - b.timestamp);
-
-        const oldestStates = entries.slice(0, limit);
-        const newestStates = entries.slice(limit);
-
-        // Update states of existing old files to register new scroll positions
-        const statesToKeep = new Map(oldestStates);
-        for (const [fileTitle, state] of newestStates) {
-            if (statesToKeep.has(fileTitle)) statesToKeep.set(fileTitle, state);
-        }
-
-        this.ephemeralStates = Object.fromEntries(statesToKeep.entries());
+        this.ephemeralStates = Object.fromEntries(entries.slice(0, limit));
     }
 }
