@@ -1,14 +1,16 @@
-# Scrolling
+# Scrolling Local
 
-A plugin to improve and extend scrolling and navigation in [Obsidian](https://obsidian.md/) with quality-of-life features.
+A personal fork of [Scrolling](https://github.com/omeyenburg/obsidian-scrolling) for [Obsidian](https://obsidian.md/). It keeps your reading position and editing position independently. If you scroll away from your cursor to read, you can reopen the note where you were reading and resume editing at the saved cursor.
 
-Quick overview:
+[Install the fork](#installation) and choose **Remember Scroll Position → Mode → Restore scroll and cursor positions**. The default mode starts at the top.
+
+## Overview
 
 - **Centered Cursor**: Keep cursor centered while editing
 - **Remember Scroll Position**: Auto-save and restore scroll/cursor position
 - **Horizontal Scrolling**
     - **Code Wrapping**: Prevent code wrapping
-    - **MathJax**: Sideways crolling of long inline MathJax
+    - **MathJax**: Sideways scrolling of long inline MathJax
     - **File Tree**: Sideways scrolling in the file tree
 - **Scroll buttons & Shortcuts**
     - **Scroll buttons & Quick commands**: Adds buttons for navigating to the top and bottom of the note
@@ -38,9 +40,22 @@ All features are **optional** and **fully configurable** in plugin settings.
 
 ### Remember Scroll Position
 
-- Saves your scroll or cursor position when closing a file
-- Restores the position when reopening the file later
-- Works for Markdown files, PDF files, and canvases
+In the Markdown editor, combined mode restores the viewport and the cursor or selection. The cursor can stay off-screen. Centered Cursor pauses during restoration and resumes when you navigate or edit.
+
+| How you open a note | Behavior in combined mode |
+| --- | --- |
+| File explorer, Quick Switcher or an empty tab | Opens at the saved position when available |
+| Plain wikilink | Uses the saved position if **Enable for link use** is on |
+| Heading or block link | Follows the specified target |
+| Back or Forward | Uses the history entry's viewport when available |
+| Background preview, such as Lynx keyboard navigation | Leaves keyboard focus in the navigator |
+| Another split | Uses that split's saved position |
+
+**Enable for link use** also applies to plugins that open files through Obsidian's link API. For example, turn off **Scroll to match** in Omnisearch if you want to resume reading instead of jumping to a search hit. A plugin that moves the cursor after opening can still change the viewport.
+
+**Store positions in file** writes to `scrolling-positions.json` in the plugin directory by default. Turning this off stops writes. Existing positions can still load at startup. Split positions are keyed by workspace layout, so rearranging splits can change which position is used.
+
+Reading view, Bases and mobile PDFs support scroll restoration only. **Scroll retry delay** applies to scroll-only and bottom modes in the Markdown editor.
 
 <img src="https://raw.githubusercontent.com/omeyenburg/obsidian-scrolling/refs/heads/master/preview/restorescroll.webp" alt="Restore scroll preview" style="max-width: 640px; width: 100%; height: auto;">
 
@@ -82,38 +97,20 @@ Enable Vim-like keybinds in reading mode:
 
 ## Installation
 
-### From Obsidian Community Plugins
+Use Obsidian 1.13.0 or later. Disable the original **Scrolling** plugin before enabling **Scrolling Local** so both plugins do not manage the same editor.
 
-1. Open **Settings → Community Plugins** in Obsidian
-2. Click **Browse** and search for **"Scrolling"**  
-   Or open directly: **obsidian://show-plugin?id=scrolling**
-3. Click **Install**, then **Enable**
-4. Configure the plugin under **Settings → Community Plugins → Scrolling**
-
-### Manual Installation
+With Node.js and npm installed, run the following from the vault's `.obsidian/plugins` directory. The fork's changes are on the `feature/cursor-restoration` branch.
 
 ```sh
-# Navigate to your vault's plugin directory
-cd /path/to/vault/.obsidian/plugins
-
-# Clone the repository
-git clone https://github.com/omeyenburg/obsidian-scrolling.git
-
-# Install dependencies and build
-cd obsidian-scrolling
-npm install
+git clone --branch feature/cursor-restoration https://github.com/ArttuLai/obsidian-scrolling.git scrolling-local
+cd scrolling-local
+npm ci
 npm run build
 ```
 
-Then enable the plugin under **Community Plugins** in Obsidian.
+Restart Obsidian and enable **Scrolling Local** under **Settings → Community plugins**. For a manual installation on another device, copy `manifest.json`, `main.js` and `styles.css` into `.obsidian/plugins/scrolling-local/`.
 
-## Changelog
-
-See [Releases](https://github.com/omeyenburg/obsidian-scrolling/releases) for version history.
-
-## Contributing
-
-Contributions are welcome! Feel free to open an issue or submit a pull request. See [CONTRIBUTING](CONTRIBUTING.md) for further information.
+See [Development and testing](CONTRIBUTING.md) for the local workflow. [Upstream releases](https://github.com/omeyenburg/obsidian-scrolling/releases) describe the original plugin.
 
 ## Similar Projects
 

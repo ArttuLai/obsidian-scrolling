@@ -55,9 +55,7 @@ function samePosition(a: EphemeralState, b: EphemeralState): boolean {
 const finalFlush = Symbol.for("scrolling-local.finalPositionFlush");
 type VaultWithFlush = Vault & { [finalFlush]?: Promise<void> };
 
-class FileLeaf extends WorkspaceLeaf {
-    view: FileView;
-}
+type FileLeaf = WorkspaceLeaf & { view: FileView };
 
 export class RememberFileStateFeature implements Feature {
     public readonly settings = {
@@ -72,7 +70,7 @@ export class RememberFileStateFeature implements Feature {
                     options: {
                         top: "Start at top (Obsidian's default)",
                         bottom: "Start at bottom",
-                        cursor: "Restore Cursor position",
+                        cursor: "Restore cursor position",
                         scroll: "Restore scroll position",
                         both: "Restore scroll and cursor positions",
                     },
@@ -147,7 +145,7 @@ export class RememberFileStateFeature implements Feature {
             },
             {
                 name: "Enable for link use",
-                desc: "Enable restoring position when clicking links to files (not headings).",
+                desc: "Restore positions for plain file links. Heading and block links keep their own destinations.",
                 control: {
                     type: "toggle",
                     key: "restoreScrollFileLink",
@@ -159,7 +157,7 @@ export class RememberFileStateFeature implements Feature {
             },
             {
                 name: "Enable only on launch",
-                desc: "Only restore position once per file per session.",
+                desc: "Restore notes when the workspace opens and skip later navigation.",
                 control: {
                     type: "toggle",
                     key: "restoreScrollInitialOnly",
@@ -235,14 +233,13 @@ export class RememberFileStateFeature implements Feature {
     private writeStatesFileDebounced!: Debouncer<[], void>;
 
     private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
-    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile }>();
+    private readonly activeOpenings = new WeakMap<WorkspaceLeaf, { file: TFile }>();
     private readonly openFiles = new WeakMap<WorkspaceLeaf, TFile>();
 
     private workspaceInitialized: boolean;
 
-    // Prime numbers :)
-    private readonly STORE_INTERVAL = 97;
-    private readonly FILE_WRITE_INTERVAL = 293;
+    private readonly STORE_INTERVAL_MS = 97;
+    private readonly FILE_WRITE_INTERVAL_MS = 293;
 
     async onload(plugin: ScrollingPlugin): Promise<void> {
         this.plugin = plugin;
@@ -265,13 +262,13 @@ export class RememberFileStateFeature implements Feature {
     private initializeDebouncers(): void {
         this.storeStateDebounced = debounce(
             this.flushPendingSaves.bind(this),
-            this.STORE_INTERVAL,
+            this.STORE_INTERVAL_MS,
             false,
         );
 
         this.writeStatesFileDebounced = debounce(
             this.writeStatesFile.bind(this),
-            this.FILE_WRITE_INTERVAL,
+            this.FILE_WRITE_INTERVAL_MS,
             true,
         );
     }
@@ -357,7 +354,7 @@ export class RememberFileStateFeature implements Feature {
 
         const background = options?.active === false || supplied?.focus === false;
         const opening = { file };
-        this.restoring.set(leaf, opening);
+        this.activeOpenings.set(leaf, opening);
         const finish = this.plugin.events.beginPositionRestore(leaf);
         try {
             if (!state) return await original.call(leaf, file, options);
@@ -369,7 +366,7 @@ export class RememberFileStateFeature implements Feature {
             const view = leaf.view;
             if (
                 background &&
-                this.restoring.get(leaf) === opening &&
+                this.activeOpenings.get(leaf) === opening &&
                 view instanceof MarkdownView &&
                 view.file === file &&
                 view.getMode() === "source"
@@ -378,7 +375,7 @@ export class RememberFileStateFeature implements Feature {
             }
         } finally {
             finish();
-            if (this.restoring.get(leaf) === opening) this.restoring.delete(leaf);
+            if (this.activeOpenings.get(leaf) === opening) this.activeOpenings.delete(leaf);
         }
     }
 
@@ -433,7 +430,6 @@ export class RememberFileStateFeature implements Feature {
      * Returns the valid normalized path or nothing.
      * Emits notices to the user on success or failure.
      * Used in the settings menu.
-     * Do not confuse with renameFileHandler.
      */
     public async renameStatesFile(newPath: string | null): Promise<string | undefined> {
         if (!this.plugin.settings.restoreScrollFileEnabled) return;
@@ -449,7 +445,6 @@ export class RememberFileStateFeature implements Feature {
             return;
         }
 
-        // Assuming this.plugin.settings.restoreScrollStoreFile is valid
         const newNormalizedPath = normalizePath(newPath);
         const oldNormalizedPath = normalizePath(this.plugin.settings.restoreScrollFilePath);
 
@@ -648,7 +643,7 @@ export class RememberFileStateFeature implements Feature {
         this.viewsByContainer.set(fileLeaf.view.containerEl, fileLeaf.view);
         const targeted = this.pendingTargets.get(fileLeaf)?.path === file.path;
         if (targeted) this.pendingTargets.delete(fileLeaf);
-        if (sameVisit || targeted || this.restoring.get(fileLeaf)?.file === file) return;
+        if (sameVisit || targeted || this.activeOpenings.get(fileLeaf)?.file === file) return;
         if (this.plugin.settings.restoreScrollInitialOnly || this.plugin.settings.restoreScrollMode === "top") return;
 
         this.cancelRestoreFrame(fileLeaf);
@@ -698,32 +693,29 @@ export class RememberFileStateFeature implements Feature {
         this.workspaceInitialized = true;
     }
 
-    /**
-     * On file deletion.
-     * Updates file cache.
-     */
     private fileDeleteHandler(file: TAbstractFile): void {
-        if (!this.ephemeralStates[file.path]) return;
-        delete this.ephemeralStates[file.path];
-        this.markDirty();
+        this.updatePositionKeys(file.path);
     }
 
-    /**
-     * On file rename.
-     * Updates file cache.
-     * Marks file as not to be restored.
-     * Do not confuse with renameStatesFile.
-     */
-    private fileRenameHandler(file: TAbstractFile, old: string): void {
-        if (!this.ephemeralStates[old]) return;
-        this.ephemeralStates[file.path] = this.ephemeralStates[old];
-        delete this.ephemeralStates[old];
-        this.markDirty();
+    private fileRenameHandler(file: TAbstractFile, oldPath: string): void {
+        this.updatePositionKeys(oldPath, file.path);
     }
 
-    /**
-     * Do not confuse with renameStatesFile.
-     */
+    // One note can have a plain path key and several path#split keys.
+    private updatePositionKeys(oldPath: string, newPath?: string): void {
+        if (oldPath === newPath) return;
+        let changed = false;
+        for (const key of Object.keys(this.ephemeralStates)) {
+            if (key !== oldPath && !key.startsWith(oldPath + "#")) continue;
+            const suffix = key.slice(oldPath.length);
+            if (suffix && !/^#\d+(-\d+)*$/.test(suffix)) continue;
+            if (newPath) this.ephemeralStates[newPath + suffix] = this.ephemeralStates[key];
+            delete this.ephemeralStates[key];
+            changed = true;
+        }
+        if (changed) this.markDirty();
+    }
+
     private getDefaultStateFilePath(): string {
         return this.plugin.manifest.dir + "/scrolling-positions.json";
     }
@@ -828,19 +820,12 @@ export class RememberFileStateFeature implements Feature {
         return await this.plugin.app.vault.adapter.exists(dirPath);
     }
 
-    /**
-     * Validates or updates the path to the storage file on disk for writing (not reading).
-     * Attempts "scrolling" and "obsidian-scrolling" as fallback directory names of this plugin.
-     */
+    // A new positions file only needs an existing parent directory.
     private async checkStatesFileWritePath(): Promise<void> {
-        // Check saved path
         if (await this.directoryOfFileExists(this.plugin.settings.restoreScrollFilePath)) return;
-
-        // Check default path
-        let default_path = this.getDefaultStateFilePath();
-        if (await this.directoryOfFileExists(default_path)) {
-            await this.plugin.settingsStore.set("restoreScrollFilePath", default_path);
-            return;
+        const defaultPath = this.getDefaultStateFilePath();
+        if (await this.directoryOfFileExists(defaultPath)) {
+            await this.plugin.settingsStore.set("restoreScrollFilePath", defaultPath);
         }
     }
 
@@ -871,50 +856,21 @@ export class RememberFileStateFeature implements Feature {
         return this.writeQueue;
     }
 
-    /**
-     * Validates or updates the path to the storage file on disk for reading (not writing).
-     * Attempts "scrolling" and "obsidian-scrolling" as fallback directory names of this plugin.
-     */
     private async checkStatesFileLoadPath(): Promise<boolean> {
-        // Check saved path
-        if (await this.plugin.app.vault.adapter.exists(this.plugin.settings.restoreScrollFilePath))
-            return true;
+        const { app, settings, settingsStore } = this.plugin;
+        if (await app.vault.adapter.exists(settings.restoreScrollFilePath)) return true;
 
-        // Check default path
-        let default_path = this.getDefaultStateFilePath();
-        if (await this.directoryOfFileExists(default_path)) {
-            await this.plugin.settingsStore.set("restoreScrollFilePath", default_path);
-            return true;
+        const defaultPath = this.getDefaultStateFilePath();
+        if (defaultPath === settings.restoreScrollFilePath || !(await app.vault.adapter.exists(defaultPath))) {
+            return false;
         }
-
-        return false;
+        await settingsStore.set("restoreScrollFilePath", defaultPath);
+        return true;
     }
 
-    /**
-     * Get id of the split that contains a given leaf.
-     * Returns a string with the nested split indices concatinated with -.
-     * Returns an empty string for the zero indexed leaf.
-     * Example: '1-0-2'
-     */
+    // Use the tab group's path through the split tree, excluding the tab index.
+    // The leftmost group keeps the original unqualified file key.
     private getSplitIdOfLeaf(leaf: WorkspaceLeaf): string {
-        /*
-         * Example hierarchy:
-         *
-         * [container leaf]
-         *   [container leaf]
-         *     [tab leaf]
-         *     [tab leaf]
-         *   [container leaf]
-         *     [container leaf]
-         *       [tab leaf]
-         *       [tab leaf]
-         *     [container leaf]
-         *       [tab leaf]
-         *       [tab leaf]
-         *
-         * We expect the input leaf to be a tab. The parent of the leaf is a container.
-         */
-
         if (!leaf?.parentSplit?.parentSplit) return "";
 
         const path: number[] = [];
@@ -935,11 +891,7 @@ export class RememberFileStateFeature implements Feature {
      */
     private getFileId(leaf: WorkspaceLeaf, file: TFile): string {
         const splitId = this.getSplitIdOfLeaf(leaf);
-        if (splitId === "") {
-            return file.path;
-        } else {
-            return file.path + "#" + splitId;
-        }
+        return splitId ? file.path + "#" + splitId : file.path;
     }
 
     /**

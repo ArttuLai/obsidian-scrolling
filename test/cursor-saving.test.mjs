@@ -338,7 +338,7 @@ test("rejected navigation releases both hooks and propagates the original error"
     leaf.onState = async () => { throw error; };
     await assert.rejects(leaf.openFile(file, { eState: { scroll: 0 } }), e => e === error);
     assert.equal(finish.mock.callCount(), 2);
-    assert.equal(feature.restoring.has(leaf), false);
+    assert.equal(feature.activeOpenings.has(leaf), false);
     assert.equal(feature.pendingTargets.has(leaf), false);
 });
 
@@ -391,4 +391,25 @@ test("one scroll burst saves both panes without rescans or stale saves after tab
     feature.storeStateDebounced.run();
     assert.equal(feature.ephemeralStates["replacement.md"], undefined);
     assert.equal(workspace.iterateRootLeaves.mock.callCount(), 1);
+});
+
+test("renaming and deleting a note updates all its split keys without matching similar names", async t => {
+    const { feature, events } = await setup(t);
+    const positions = { "A.md": 1, "A.md#1": 2, "A.md#1-0": 3, "A.md#1.md": 4 };
+    for (const [key, scroll] of Object.entries(positions)) feature.ephemeralStates[key] = { scroll };
+    events.rename({ path: "B.md" }, "A.md");
+    assert.equal(feature.ephemeralStates["B.md#1-0"].scroll, 3);
+    assert.equal(feature.ephemeralStates["B.md#1"].scroll, 2);
+    events.remove({ path: "B.md" });
+    assert.deepEqual(feature.ephemeralStates, { "A.md#1.md": { scroll: 4 } });
+});
+
+test("a missing positions file preserves the in-memory cache and configured path", async t => {
+    const { feature, settings, move } = await setup(t);
+    move(3);
+    feature.plugin.manifest = { dir: "plugins/scrolling-local" };
+    feature.plugin.app.vault.adapter.exists = async path => path === feature.plugin.manifest.dir;
+    await RememberFileStateFeature.prototype.loadStatesFile.call(feature);
+    assert.equal(settings.restoreScrollFilePath, "positions.json");
+    assert.equal(feature.ephemeralStates["A.md"].cursor.from.ch, 3);
 });
