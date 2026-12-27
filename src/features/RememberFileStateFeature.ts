@@ -214,7 +214,7 @@ export class RememberFileStateFeature implements Feature {
     // If atleast one file is opening, no file states will be saved.
     private numOpeningFiles = 0;
 
-    private storeStateDebounced!: Debouncer<[HTMLElement?, Event?], void>;
+    private storeStateDebounced!: Debouncer<[HTMLElement], void>;
     private writeStatesFileDebounced!: Debouncer<[], void>;
 
     private openLeafIds = new Set();
@@ -333,7 +333,7 @@ export class RememberFileStateFeature implements Feature {
         plugin.events.onFileDelete(this.fileDeleteHandler.bind(this));
         plugin.events.onFileRename(this.fileRenameHandler.bind(this));
         plugin.events.onLayoutReady(this.layoutReadyHandler.bind(this));
-        plugin.events.onLayoutReady(this.cursorUpdateHandler.bind(this));
+        plugin.events.onCursorUpdate(this.cursorUpdateHandler.bind(this));
 
         // Read the positions file here rather than from the plugin, so this feature
         // owns its whole startup. `FeatureRegistry.loadAll` awaits `onload`, so the
@@ -526,9 +526,20 @@ export class RememberFileStateFeature implements Feature {
     /**
      * On cursor update.
      */
-    private cursorUpdateHandler(_editor: Editor, _docChanged: boolean, vimModeChanged: boolean) {
+    private cursorUpdateHandler(editor: Editor, _docChanged: boolean, vimModeChanged: boolean) {
         if (vimModeChanged) return;
-        this.storeStateDebounced();
+        // The editor can own the selection even when its window is inactive.
+        const { contentDOM } = editor.cm;
+        if (!contentDOM.contains(contentDOM.ownerDocument.activeElement)) return;
+        const view = this.plugin.app.workspace.getActiveViewOfType(MarkdownView);
+        if (
+            !view || view.editor !== editor || view.getMode() !== "source" ||
+            view.leaf.working || this.plugin.events.isRestoringPosition(view.leaf)
+        ) return;
+
+        // A keyboard switch can reuse this editor before the scroll debounce fires.
+        // Capture the selection now and debounce only the disk write.
+        if (this.storeFileState(view)) this.writeStatesFileDebounced();
     }
 
     private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
@@ -912,63 +923,62 @@ export class RememberFileStateFeature implements Feature {
      * Checks and saves current scroll & cursor position in state cache.
      * Discards old states if number of stored states is limited.
      */
-    private storeFileState(el?: Element, _event?: Event): void {
+    private storeFileState(source: Element | MarkdownView): boolean {
         const mode = this.plugin.settings.restoreScrollMode;
-        if (mode === "top" || mode === "bottom") return;
+        if (mode === "top" || mode === "bottom") return false;
 
-        if (!this.workspaceInitialized || this.numOpeningFiles > 0) return;
+        if (!this.workspaceInitialized || this.numOpeningFiles > 0) return false;
 
-        // If element is provided, find matching view. Otherwise use active view.
-        // Not active leaves can be scrolled.
-        // Blocked while loading (leaf.working) or not rendered (leaf.width is zero).
+        // Cursor events already identify the view. Scroll events can come from any pane.
         let view: FileView = null;
-        if (el) {
+        if (source instanceof MarkdownView) {
+            view = source;
+        } else {
             this.plugin.app.workspace.iterateRootLeaves((leaf) => {
                 if (
                     !leaf.working &&
                     leaf.width &&
                     leaf.view instanceof FileView &&
-                    leaf.view.containerEl.contains(el)
+                    leaf.view.containerEl.contains(source)
                 ) {
                     view = leaf.view;
                 }
             });
-        } else {
-            view = this.plugin.app.workspace.getActiveViewOfType(FileView);
         }
-        if (!view) return;
+        if (!view?.file) return false;
 
         const fileId = this.getFileId(view.leaf, view.file);
 
         const timestamp = Date.now();
+        const existing = this.ephemeralStates[fileId];
 
         if (view instanceof MarkdownView && view.getMode() == "source") {
-            const scrollTop = view.editor.getScrollInfo().top;
+            const scrollTop = view.editor.cm.scrollDOM.scrollTop;
             const { cursor, scroll } = view.getEphemeralState() as {
                 cursor?: EditorRange;
                 scroll?: number;
             };
 
-            // This function is also invoked on file load when using the file tree.
-            // Simple to filter out by checking for undefined.
-            if (cursor === undefined || scroll === undefined) return;
+            // Before the first scroll, a ready editor can have a cursor but no scroll field.
+            // Keep ignoring incomplete state from scroll events during file loading.
+            const position = scroll ?? (source instanceof MarkdownView && scrollTop === 0 ? 0 : undefined);
+            if (!cursor || position === undefined) return false;
 
-            this.ephemeralStates[fileId] = {
-                timestamp,
-                cursor,
-                scroll,
-                scrollTop,
-            };
+            this.ephemeralStates[fileId] = { timestamp, cursor, scroll: position, scrollTop };
         } else {
             const scrollTop = this.getScroller(view)?.scrollTop;
-            if (scrollTop) this.ephemeralStates[fileId] = { timestamp, scrollTop };
+            if (!scrollTop) return false;
+            this.ephemeralStates[fileId] = { timestamp, scrollTop };
         }
 
+        // Updating a cursor cannot grow the cache. Avoid enumerating it on every key.
+        if (source instanceof MarkdownView && existing) return true;
         if (this.plugin.settings.restoreScrollAge) {
             this.discardNewStates();
         } else {
             this.discardOldStates();
         }
+        return true;
     }
 
     /**

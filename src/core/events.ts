@@ -346,7 +346,7 @@ export class Events {
 
         // Cursor updated in the active editor.
         const editor = this.plugin.app.workspace.activeEditor?.editor;
-        if (!editor) return;
+        if (!editor || editor.cm !== update.view) return;
 
         // Only proceed if its a cursor or edit event
         if (!update.selectionSet && !update.docChanged) {
