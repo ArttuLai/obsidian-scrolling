@@ -4,7 +4,6 @@ import {
     Editor,
     TFile,
     TAbstractFile,
-    OpenViewState,
     Workspace,
 } from "obsidian";
 import { EditorView, ViewUpdate } from "@codemirror/view";
@@ -43,10 +42,11 @@ export class Events {
     private lastWheelEventTime = 0;
     private lastWheelScrollElement: HTMLElement | null = null;
 
-    /**
-     * Indicates whether Obsidian is opening a link right now.
-     */
-    public isOpeningWithLink = false;
+    private openingLinks = 0;
+
+    public get isOpeningWithLink(): boolean {
+        return this.openingLinks > 0;
+    }
 
     // A leaf can be reused for another note while an earlier open is still pending.
     private readonly positionRestores = new WeakMap<WorkspaceLeaf, number>();
@@ -122,25 +122,18 @@ export class Events {
             });
         });
 
-        // Monkey-patch the OpenLinkText function to mark interaction as link use.
+        // A nested or concurrent link can finish before the first one settles.
         plugin.register(
             around(Workspace.prototype, {
-                openLinkText(oldOpenLinkText) {
-                    return async function (
-                        this: Workspace,
-                        linktext: string,
-                        sourcePath: string,
-                        newLeaf?: boolean,
-                        openViewState?: OpenViewState,
-                    ) {
-                        plugin.events.isOpeningWithLink = true;
-
-                        const args = [linktext, sourcePath, newLeaf, openViewState];
-                        const result = await oldOpenLinkText.apply(this, args);
-
-                        plugin.events.isOpeningWithLink = false;
-
-                        return result;
+                openLinkText(original) {
+                    return async function (this: Workspace, ...args: Parameters<Workspace["openLinkText"]>) {
+                        const { events } = plugin;
+                        events.openingLinks++;
+                        try {
+                            return await original.apply(this, args);
+                        } finally {
+                            events.openingLinks--;
+                        }
                     };
                 },
             }),
