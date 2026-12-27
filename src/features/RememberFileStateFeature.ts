@@ -264,12 +264,16 @@ export class RememberFileStateFeature implements Feature {
                         // transition instead of clearing it when the promise settles.
                         pendingTargets.delete(this);
                         const path = state.state?.file;
-                        if (
-                            state.type !== "markdown" ||
-                            typeof path !== "string" ||
-                            plugin.settings.restoreScrollMode !== "both" ||
-                            !(state.popstate ? ephemeral?.scroll != null : hasNavigationTarget(ephemeral))
-                        ) return original.call(this, state, ephemeral);
+                        // Capture the preference while openLinkText is still in progress.
+                        // Its flag may already be cleared when file-open arrives.
+                        const skipLink = plugin.events.isOpeningWithLink &&
+                            !plugin.settings.restoreScrollFileLink;
+                        const hasTarget = state.type === "markdown" &&
+                            plugin.settings.restoreScrollMode === "both" &&
+                            (state.popstate ? ephemeral?.scroll != null : hasNavigationTarget(ephemeral));
+                        if (typeof path !== "string" || (!skipLink && !hasTarget)) {
+                            return original.call(this, state, ephemeral);
+                        }
 
                         const target = { path };
                         pendingTargets.set(this, target);
@@ -605,7 +609,7 @@ export class RememberFileStateFeature implements Feature {
         // Check whether the same file is already opened in other tab of the same split.
         if (this.isFileOpenedInSplit(fileLeaf)) return;
 
-        // The opening leaf already received its position. Do not scroll it again.
+        // Respect explicit destinations and links for which restoration was disabled.
         if (this.pendingTargets.get(fileLeaf)?.path === file.path || this.restoring.get(fileLeaf)?.file === file) {
             this.pendingTargets.delete(fileLeaf);
             this.writeStatesFileDebounced();
