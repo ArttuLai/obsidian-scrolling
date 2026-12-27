@@ -6,7 +6,10 @@ import { readFileSync } from "node:fs";
 
 // Load the real feature with a small stand-in for the desktop-only Obsidian runtime.
 const require = createRequire(import.meta.url);
-class WorkspaceLeaf { openFile() {} setViewState() {} }
+class WorkspaceLeaf {
+    openFile(...args) { return this.onOpen?.(...args); }
+    setViewState(...args) { return this.onState?.(...args); }
+}
 class FileView {}
 class MarkdownView extends FileView {}
 const obsidian = {
@@ -288,4 +291,51 @@ test("tab switches avoid rescans and reopening after an empty tab starts a new v
     events.open(a.view.file);
     assert.equal(feature.restoreFileState.mock.callCount(), 1);
     assert.equal(workspace.iterateRootLeaves.mock.callCount(), 1);
+});
+
+test("nested navigation hooks preserve explicit targets and suppress delayed fallback", async t => {
+    const { feature, view, events } = await setup(t);
+    const { leaf } = view;
+    const file = { path: "target.md", extension: "md" };
+    const options = { active: true, eState: { line: 0 } };
+    let depth = 0;
+    events.beginPositionRestore = owner => {
+        assert.equal(owner, leaf);
+        depth++;
+        return () => depth--;
+    };
+    leaf.onOpen = async (target, supplied) => {
+        assert.equal(target, file);
+        assert.equal(supplied, options);
+        assert.equal(depth, 1);
+        await leaf.setViewState({ type: "markdown", state: { file: file.path } }, supplied.eState);
+        assert.equal(depth, 1);
+    };
+    leaf.onState = (_state, ephemeral) => {
+        assert.equal(ephemeral, options.eState);
+        assert.equal(depth, 2);
+        view.file = file;
+    };
+    await leaf.openFile(file, options);
+    assert.equal(depth, 0);
+    feature.plugin.app.workspace.getActiveFileView = () => view;
+    feature.restoreFileState = t.mock.fn();
+    events.open(file);
+    assert.equal(feature.restoreFileState.mock.callCount(), 0);
+    assert.equal(feature.pendingTargets.has(leaf), false);
+});
+
+test("rejected navigation releases both hooks and propagates the original error", async t => {
+    const { feature, view, events } = await setup(t);
+    const { leaf, file } = view;
+    const error = new Error("navigation failed");
+    const finish = t.mock.fn();
+    events.beginPositionRestore = () => finish;
+    leaf.onOpen = (_, options) =>
+        leaf.setViewState({ type: "markdown", state: { file: file.path } }, options.eState);
+    leaf.onState = async () => { throw error; };
+    await assert.rejects(leaf.openFile(file, { eState: { scroll: 0 } }), e => e === error);
+    assert.equal(finish.mock.callCount(), 2);
+    assert.equal(feature.restoring.has(leaf), false);
+    assert.equal(feature.pendingTargets.has(leaf), false);
 });

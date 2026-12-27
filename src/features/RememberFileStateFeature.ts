@@ -235,6 +235,8 @@ export class RememberFileStateFeature implements Feature {
     private storeStateDebounced!: Debouncer<[HTMLElement], void>;
     private writeStatesFileDebounced!: Debouncer<[], void>;
 
+    private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
+    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile }>();
     private readonly openFiles = new WeakMap<WorkspaceLeaf, TFile>();
 
     private workspaceInitialized: boolean;
@@ -253,6 +255,15 @@ export class RememberFileStateFeature implements Feature {
         // True when plugin is reloaded.
         this.workspaceInitialized = this.plugin.app.workspace.layoutReady;
 
+        this.initializeDebouncers();
+        this.registerNavigationHooks();
+        this.registerEvents();
+
+        // Load saved positions even when writing them to disk is disabled.
+        await this.loadStatesFile();
+    }
+
+    private initializeDebouncers(): void {
         this.storeStateDebounced = debounce(
             this.storeFileState.bind(this),
             this.STORE_INTERVAL,
@@ -264,103 +275,111 @@ export class RememberFileStateFeature implements Feature {
             this.FILE_WRITE_INTERVAL,
             true,
         );
+    }
 
-        // Supply both positions during ordinary note switches, before the file-open retry loop.
-        const getOpeningState = (leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) =>
-            this.getOpeningState(leaf, file, options);
-        const { restoring, pendingTargets, openFiles } = this;
-        plugin.register(
+    private registerEvents(): void {
+        const { events } = this.plugin;
+        events.onScroll(this.scrollHandler.bind(this));
+        events.onMouseUp(this.mouseUpHandler.bind(this));
+        events.onFileOpen(this.fileOpenHandler.bind(this));
+        events.onFileDelete(this.fileDeleteHandler.bind(this));
+        events.onFileRename(this.fileRenameHandler.bind(this));
+        events.onLayoutReady(this.layoutReadyHandler.bind(this));
+        events.onCursorUpdate(this.cursorUpdateHandler.bind(this));
+    }
+
+    private registerNavigationHooks(): void {
+        // The wrappers receive the workspace leaf as `this`. Bind the feature separately.
+        const setViewState: typeof this.handleViewState = this.handleViewState.bind(this);
+        const openFile: typeof this.handleOpenFile = this.handleOpenFile.bind(this);
+        this.plugin.register(
             around(WorkspaceLeaf.prototype, {
                 setViewState(original) {
-                    return async function (
-                        this: WorkspaceLeaf,
-                        state: ViewState & { popstate?: boolean },
-                        ephemeral?: OpenViewState["eState"],
-                    ) {
-                        // Back/Forward bypass openFile. The file-open event can arrive
-                        // after setViewState resolves, so expire the target on the next
-                        // transition instead of clearing it when the promise settles.
-                        pendingTargets.delete(this);
-                        const path = state.state?.file;
-                        // Reusing a tab (including clearing it) ends its previous visit.
-                        if (openFiles.get(this)?.path !== path) openFiles.delete(this);
-                        // Capture the preference while openLinkText is still in progress.
-                        // Its flag may already be cleared when file-open arrives.
-                        const skipLink = plugin.events.isOpeningWithLink &&
-                            !plugin.settings.restoreScrollFileLink;
-                        const hasTarget = state.type === "markdown" &&
-                            plugin.settings.restoreScrollMode === "both" &&
-                            (state.popstate ? ephemeral?.scroll != null : hasNavigationTarget(ephemeral));
-                        if (typeof path !== "string" || (!skipLink && !hasTarget)) {
-                            return original.call(this, state, ephemeral);
-                        }
-
-                        const target = { path };
-                        pendingTargets.set(this, target);
-                        const finish = plugin.events.beginPositionRestore(this);
-                        try {
-                            await original.call(this, state, ephemeral);
-                        } catch (error) {
-                            if (pendingTargets.get(this) === target) pendingTargets.delete(this);
-                            throw error;
-                        } finally {
-                            finish();
-                        }
+                    return function (this: WorkspaceLeaf, state, ephemeral) {
+                        return setViewState(this, original, state, ephemeral);
                     };
                 },
                 openFile(original) {
-                    return async function (this: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
-                        const supplied = options?.eState;
-                        const target = plugin.settings.restoreScrollMode === "both" && hasNavigationTarget(supplied);
-                        const state = target ? undefined : getOpeningState(this, file, options);
-                        if (!state && !target) return original.call(this, file, options);
-
-                        const background = options?.active === false || supplied?.focus === false;
-                        const opening = { file };
-                        restoring.set(this, opening);
-                        const finish = plugin.events.beginPositionRestore(this);
-                        try {
-                            // Desktop Obsidian forces focus for eState.cursor, even with focus: false.
-                            if (state && background) {
-                                const eState = { ...supplied, scroll: state.scroll };
-                                await original.call(this, file, { ...options, eState });
-                                const view = this.view;
-                                if (
-                                    restoring.get(this) === opening &&
-                                    view instanceof MarkdownView &&
-                                    view.file === file &&
-                                    view.getMode() === "source"
-                                ) {
-                                    restoreSelection(view.editor, state.cursor);
-                                }
-                            } else {
-                                await original.call(this, file, state ? {
-                                    ...options, eState: { ...supplied, ...state },
-                                } : options);
-                            }
-                        } finally {
-                            finish();
-                            if (restoring.get(this) === opening) restoring.delete(this);
-                        }
+                    return function (this: WorkspaceLeaf, file, options) {
+                        return openFile(this, original, file, options);
                     };
                 },
             }),
         );
+    }
 
-        plugin.events.onScroll(this.scrollHandler.bind(this));
-        plugin.events.onMouseUp(this.mouseUpHandler.bind(this));
-        plugin.events.onFileOpen(this.fileOpenHandler.bind(this));
-        plugin.events.onFileDelete(this.fileDeleteHandler.bind(this));
-        plugin.events.onFileRename(this.fileRenameHandler.bind(this));
-        plugin.events.onLayoutReady(this.layoutReadyHandler.bind(this));
-        plugin.events.onCursorUpdate(this.cursorUpdateHandler.bind(this));
+    // Back/Forward bypass openFile. The file-open event can arrive after setViewState
+    // resolves, so keep its target until the event or the next transition.
+    private async handleViewState(
+        leaf: WorkspaceLeaf,
+        original: WorkspaceLeaf["setViewState"],
+        state: ViewState & { popstate?: boolean },
+        ephemeral?: OpenViewState["eState"],
+    ): Promise<void> {
+        const { pendingTargets, openFiles } = this;
+        const { settings, events } = this.plugin;
+        pendingTargets.delete(leaf);
+        const path = state.state?.file;
+        if (openFiles.get(leaf)?.path !== path) openFiles.delete(leaf);
 
-        // Read the positions file here rather than from the plugin, so this feature
-        // owns its whole startup. `FeatureRegistry.loadAll` awaits `onload`, so the
-        // states are in memory before the feature returns. Deliberately not gated on
-        // `restoreScrollFileEnabled`: having storage turned off should not discard the
-        // file, or re-enabling it later would start from an empty table.
-        await this.loadStatesFile();
+        // Capture the preference before openLinkText clears its flag.
+        const skipLink = events.isOpeningWithLink && !settings.restoreScrollFileLink;
+        const hasTarget = state.type === "markdown" &&
+            settings.restoreScrollMode === "both" &&
+            (state.popstate ? ephemeral?.scroll != null : hasNavigationTarget(ephemeral));
+        if (typeof path !== "string" || (!skipLink && !hasTarget)) {
+            return original.call(leaf, state, ephemeral);
+        }
+
+        const target = { path };
+        pendingTargets.set(leaf, target);
+        const finish = events.beginPositionRestore(leaf);
+        try {
+            await original.call(leaf, state, ephemeral);
+        } catch (error) {
+            if (pendingTargets.get(leaf) === target) pendingTargets.delete(leaf);
+            throw error;
+        } finally {
+            finish();
+        }
+    }
+
+    private async handleOpenFile(
+        leaf: WorkspaceLeaf,
+        original: WorkspaceLeaf["openFile"],
+        file: TFile,
+        options?: OpenViewState,
+    ): Promise<void> {
+        const supplied = options?.eState;
+        const target = this.plugin.settings.restoreScrollMode === "both" && hasNavigationTarget(supplied);
+        const state = target ? undefined : this.getOpeningState(leaf, file, options);
+        if (!state && !target) return original.call(leaf, file, options);
+
+        const background = options?.active === false || supplied?.focus === false;
+        const opening = { file };
+        this.restoring.set(leaf, opening);
+        const finish = this.plugin.events.beginPositionRestore(leaf);
+        try {
+            if (!state) return await original.call(leaf, file, options);
+
+            // Desktop Obsidian forces focus for eState.cursor, even with focus: false.
+            const position = background ? { scroll: state.scroll } : state;
+            await original.call(leaf, file, { ...options, eState: { ...supplied, ...position } });
+
+            const view = leaf.view;
+            if (
+                background &&
+                this.restoring.get(leaf) === opening &&
+                view instanceof MarkdownView &&
+                view.file === file &&
+                view.getMode() === "source"
+            ) {
+                restoreSelection(view.editor, state.cursor);
+            }
+        } finally {
+            finish();
+            if (this.restoring.get(leaf) === opening) this.restoring.delete(leaf);
+        }
     }
 
     onunload(): void {
@@ -573,9 +592,6 @@ export class RememberFileStateFeature implements Feature {
         // Capture the selection now and debounce only the disk write.
         this.storeFileState(view);
     }
-
-    private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
-    private readonly restoring = new WeakMap<WorkspaceLeaf, { file: TFile }>();
 
     private getOpeningState(leaf: WorkspaceLeaf, file: TFile, options?: OpenViewState) {
         const { settings, events } = this.plugin;
