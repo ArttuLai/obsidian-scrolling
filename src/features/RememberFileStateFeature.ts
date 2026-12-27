@@ -14,7 +14,7 @@ import {
     setIcon,
 } from "obsidian";
 import { around } from "monkey-around";
-import type { OpenViewState, Setting, TextComponent, ViewState } from "obsidian";
+import type { OpenViewState, Setting, TextComponent, Vault, ViewState } from "obsidian";
 import type { Feature, FeatureSettingsDefinition, ScrollingPlugin } from "@core/Feature";
 import type { CustomRenderContext } from "@core/settings.schema";
 
@@ -43,6 +43,17 @@ interface EphemeralState {
     scrollTop?: number;
     cursor?: EditorRange;
 }
+
+function samePosition(a: EphemeralState, b: EphemeralState): boolean {
+    return a.scroll === b.scroll && a.scrollTop === b.scrollTop &&
+        a.cursor?.from.line === b.cursor?.from.line && a.cursor?.from.ch === b.cursor?.from.ch &&
+        a.cursor?.to.line === b.cursor?.to.line && a.cursor?.to.ch === b.cursor?.to.ch;
+}
+
+// Obsidian does not await onunload. A replacement plugin instance shares the
+// vault, but not module variables, so publish only the outstanding final flush.
+const finalFlush = Symbol.for("scrolling-local.finalPositionFlush");
+type VaultWithFlush = Vault & { [finalFlush]?: Promise<void> };
 
 class FileLeaf extends WorkspaceLeaf {
     view: FileView;
@@ -178,6 +189,10 @@ export class RememberFileStateFeature implements Feature {
                 name: "Store positions in file",
                 desc: "Save positions inside a file to keep them after Obsidian restarts.",
                 aliases: ["Storage file path"],
+                onChange: (enabled): void => {
+                    if (enabled && this.dirty) this.writeStatesFileDebounced();
+                    if (!enabled) this.writeStatesFileDebounced.cancel();
+                },
                 control: {
                     type: "toggle",
                     key: "restoreScrollFileEnabled",
@@ -210,6 +225,8 @@ export class RememberFileStateFeature implements Feature {
 
     private ephemeralStates: Record<string, EphemeralState> = {};
     private checkedLimit?: number;
+    private dirty = false;
+    private writeQueue = Promise.resolve();
 
     // Number of files that are currently opening.
     // If atleast one file is opening, no file states will be saved.
@@ -344,7 +361,16 @@ export class RememberFileStateFeature implements Feature {
         await this.loadStatesFile();
     }
 
-    onunload(): void {}
+    onunload(): void {
+        this.storeStateDebounced.run();
+        this.writeStatesFileDebounced.cancel();
+        const vault = this.plugin.app.vault as VaultWithFlush;
+        const flush = this.writeStatesFile();
+        vault[finalFlush] = flush;
+        void flush.finally(() => {
+            if (vault[finalFlush] === flush) delete vault[finalFlush];
+        });
+    }
 
     /**
      * Returns the number of stored file states.
@@ -361,6 +387,8 @@ export class RememberFileStateFeature implements Feature {
      * so a missing file cannot discard positions this session has already recorded.
      */
     public async loadStatesFile(): Promise<void> {
+        const pending = (this.plugin.app.vault as VaultWithFlush)[finalFlush];
+        if (pending !== undefined) await pending;
         const exists = await this.checkStatesFileLoadPath();
         if (!exists) return;
         const filePath = this.plugin.settings.restoreScrollFilePath;
@@ -410,6 +438,7 @@ export class RememberFileStateFeature implements Feature {
 
         const adapter = this.plugin.app.vault.adapter;
 
+        await this.writeQueue;
         if (!(await this.directoryOfFileExists(newNormalizedPath))) {
             new Notice(`Directory of file does not exist.`);
             return;
@@ -509,13 +538,12 @@ export class RememberFileStateFeature implements Feature {
 
     /**
      * On scroll event.
-     * Requests to save the file scroll state & store it in a file.
+     * Capture the final viewport after a burst of scrolling.
      */
     private scrollHandler(event: Event): void {
         if (!this.workspaceInitialized || this.numOpeningFiles > 0) return;
 
         this.storeStateDebounced(event.target as HTMLElement);
-        this.writeStatesFileDebounced();
     }
 
     /**
@@ -541,7 +569,7 @@ export class RememberFileStateFeature implements Feature {
 
         // A keyboard switch can reuse this editor before the scroll debounce fires.
         // Capture the selection now and debounce only the disk write.
-        if (this.storeFileState(view)) this.writeStatesFileDebounced();
+        this.storeFileState(view);
     }
 
     private readonly pendingTargets = new WeakMap<WorkspaceLeaf, { path: string }>();
@@ -625,7 +653,6 @@ export class RememberFileStateFeature implements Feature {
         // Respect explicit destinations and links for which restoration was disabled.
         if (this.pendingTargets.get(fileLeaf)?.path === file.path || this.restoring.get(fileLeaf)?.file === file) {
             this.pendingTargets.delete(fileLeaf);
-            this.writeStatesFileDebounced();
             return;
         }
 
@@ -655,8 +682,6 @@ export class RememberFileStateFeature implements Feature {
             }
         };
         iter();
-
-        this.writeStatesFileDebounced();
     }
 
     /**
@@ -682,7 +707,9 @@ export class RememberFileStateFeature implements Feature {
      * Updates file cache.
      */
     private fileDeleteHandler(file: TAbstractFile): void {
+        if (!this.ephemeralStates[file.path]) return;
         delete this.ephemeralStates[file.path];
+        this.markDirty();
     }
 
     /**
@@ -695,6 +722,7 @@ export class RememberFileStateFeature implements Feature {
         if (!this.ephemeralStates[old]) return;
         this.ephemeralStates[file.path] = this.ephemeralStates[old];
         delete this.ephemeralStates[old];
+        this.markDirty();
     }
 
     /**
@@ -830,25 +858,31 @@ export class RememberFileStateFeature implements Feature {
         }
     }
 
-    /**
-     * Updates the state file path.
-     * Writes the state file on disk asynchronously.
-     *  TODO: should write to a temporary file to avoid interrupt corruptions.
-     */
-    private async writeStatesFile(): Promise<void> {
-        if (!this.plugin.settings.restoreScrollFileEnabled) return;
+    private markDirty(): void {
+        this.dirty = true;
+        if (this.plugin.settings.restoreScrollFileEnabled) this.writeStatesFileDebounced();
+    }
 
-        await this.checkStatesFileWritePath();
-        const filePath = this.plugin.settings.restoreScrollFilePath;
-
-        try {
-            const data = JSON.stringify(this.ephemeralStates);
-            await this.plugin.app.vault.adapter.write(filePath, data);
-        } catch {
-            new Notice("Failed to write scroll positions file. Disabling disk storage.");
-            console.error("Failed to write scroll positions file:", filePath);
-            await this.plugin.settingsStore.set("restoreScrollFileEnabled", false);
-        }
+    private writeStatesFile(): Promise<void> {
+        // Serialize snapshots. A queued flush can be skipped if an earlier one
+        // already included the latest edits while waiting for the storage path.
+        this.writeQueue = this.writeQueue.then(async () => {
+            if (!this.dirty || !this.plugin.settings.restoreScrollFileEnabled) return;
+            try {
+                await this.checkStatesFileWritePath();
+                if (!this.plugin.settings.restoreScrollFileEnabled) return;
+                const data = JSON.stringify(this.ephemeralStates);
+                // Edits during the write must set dirty again and schedule another flush.
+                this.dirty = false;
+                await this.plugin.app.vault.adapter.write(this.plugin.settings.restoreScrollFilePath, data);
+            } catch (error) {
+                this.dirty = true;
+                new Notice("Failed to write scroll positions file. Disabling disk storage.");
+                console.error("Failed to write scroll positions file:", error);
+                await this.plugin.settingsStore.set("restoreScrollFileEnabled", false);
+            }
+        });
+        return this.writeQueue;
     }
 
     /**
@@ -926,11 +960,11 @@ export class RememberFileStateFeature implements Feature {
      * Checks and saves current scroll & cursor position in state cache.
      * Discards old states if number of stored states is limited.
      */
-    private storeFileState(source: Element | MarkdownView): boolean {
+    private storeFileState(source: Element | MarkdownView): void {
         const mode = this.plugin.settings.restoreScrollMode;
-        if (mode === "top" || mode === "bottom") return false;
+        if (mode === "top" || mode === "bottom") return;
 
-        if (!this.workspaceInitialized || this.numOpeningFiles > 0) return false;
+        if (!this.workspaceInitialized || this.numOpeningFiles > 0) return;
 
         // Cursor events already identify the view. Scroll events can come from any pane.
         let view: FileView = null;
@@ -948,11 +982,12 @@ export class RememberFileStateFeature implements Feature {
                 }
             });
         }
-        if (!view?.file) return false;
+        if (!view?.file) return;
 
         const fileId = this.getFileId(view.leaf, view.file);
 
         const timestamp = Date.now();
+        let next: EphemeralState;
         const existing = this.ephemeralStates[fileId];
 
         if (view instanceof MarkdownView && view.getMode() == "source") {
@@ -965,33 +1000,39 @@ export class RememberFileStateFeature implements Feature {
             // Before the first scroll, a ready editor can have a cursor but no scroll field.
             // Keep ignoring incomplete state from scroll events during file loading.
             const position = scroll ?? (source instanceof MarkdownView && scrollTop === 0 ? 0 : undefined);
-            if (!cursor || position === undefined) return false;
+            if (!cursor || position === undefined) return;
 
-            this.ephemeralStates[fileId] = { timestamp, cursor, scroll: position, scrollTop };
+            next = { timestamp, cursor, scroll: position, scrollTop };
         } else {
             const scrollTop = this.getScroller(view)?.scrollTop;
-            if (!scrollTop) return false;
-            this.ephemeralStates[fileId] = { timestamp, scrollTop };
+            if (!scrollTop) return;
+            next = { timestamp, scrollTop };
         }
 
         // Rechecking an unchanged limit on every cursor or scroll update would
         // enumerate the entire cache even though its size cannot have grown.
         const limit = this.plugin.settings.restoreScrollLimit;
-        if (!existing || this.checkedLimit !== limit) this.enforceStateLimit(limit);
-        return true;
+        const changed = !existing || !samePosition(existing, next);
+        // Preserve recency in memory without writing just to refresh a timestamp.
+        this.ephemeralStates[fileId] = next;
+        const removed = !existing || this.checkedLimit !== limit ? this.enforceStateLimit(limit) : 0;
+        // Keeping the oldest positions can evict just the entry we tried to add.
+        if (!existing && removed === 1 && !this.ephemeralStates[fileId]) return;
+        if (changed || removed > 0) this.markDirty();
     }
 
-    private enforceStateLimit(limit: number): void {
+    private enforceStateLimit(limit: number): number {
         this.checkedLimit = limit;
-        if (limit <= 0) return;
+        if (limit <= 0) return 0;
 
         const entries = Object.entries(this.ephemeralStates);
-        if (entries.length <= limit) return;
+        if (entries.length <= limit) return 0;
 
         const keepOldest = this.plugin.settings.restoreScrollAge;
         entries.sort(([, a], [, b]) =>
             keepOldest ? a.timestamp - b.timestamp : b.timestamp - a.timestamp,
         );
         this.ephemeralStates = Object.fromEntries(entries.slice(0, limit));
+        return entries.length - limit;
     }
 }

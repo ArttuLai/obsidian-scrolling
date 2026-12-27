@@ -10,7 +10,19 @@ class WorkspaceLeaf { openFile() {} setViewState() {} }
 class MarkdownView {}
 const obsidian = {
     WorkspaceLeaf, MarkdownView,
-    debounce: (fn) => fn,
+    Notice: class {},
+    // Advance debounced operations explicitly so tests never depend on real timers.
+    debounce(fn) {
+        let pending;
+        const schedule = (...args) => { pending = args; };
+        schedule.cancel = () => { pending = undefined; };
+        schedule.run = () => {
+            const args = pending;
+            schedule.cancel();
+            if (args) return fn(...args);
+        };
+        return schedule;
+    },
 };
 const { code } = transformSync(readFileSync("src/features/RememberFileStateFeature.ts", "utf8"), {
     loader: "ts", format: "cjs",
@@ -35,23 +47,24 @@ async function setup(t) {
         onCursorUpdate: fn => { update = fn; },
         isRestoringPosition: () => leaf.restoring,
         onLayoutReady() {}, onScroll() {}, onMouseUp() {}, onFileOpen() {},
-        onFileDelete() {}, onFileRename(fn) { this.rename = fn; },
+        onFileDelete(fn) { this.remove = fn; }, onFileRename(fn) { this.rename = fn; },
     };
-    const settings = { restoreScrollMode: "both", restoreScrollFilePath: "positions.json", restoreScrollLimit: 100 };
+    const settings = { restoreScrollMode: "both", restoreScrollFilePath: "positions.json", restoreScrollLimit: 100, restoreScrollFileEnabled: true };
     feature.loadStatesFile = async () => {};
-    feature.writeStatesFile = t.mock.fn();
+    const write = t.mock.fn(async () => {});
     await feature.onload({
         settings, events, register: cleanup => t.after(cleanup),
-        app: { workspace: { layoutReady: true, getActiveViewOfType: () => view } },
+        settingsStore: { set(key, value) { settings[key] = value; } },
+        app: { vault: { adapter: { write } }, workspace: { layoutReady: true, getActiveViewOfType: () => view } },
     });
-    return { feature, view, settings, events, move(from, to = from, vim = false) {
+    return { feature, view, settings, events, write, move(from, to = from, vim = false) {
         view.state = { cursor: { from: { line: 0, ch: from }, to: { line: 0, ch: to } } };
         update(editor, false, vim);
     } };
 }
 
 test("keyboard-only moves retain the latest selection across immediate editor reuse", async t => {
-    const { feature, view, move } = await setup(t);
+    const { feature, view, move, write } = await setup(t);
     move(1);
     move(4, 7);
     view.file = { path: "B.md" };
@@ -60,11 +73,12 @@ test("keyboard-only moves retain the latest selection across immediate editor re
     assert.equal(a.scroll, 0);
     assert.deepEqual(a.cursor, { from: { line: 0, ch: 4 }, to: { line: 0, ch: 7 } });
     assert.equal(feature.ephemeralStates["B.md"].cursor.from.ch, 2);
-    assert.ok(feature.writeStatesFile.mock.callCount() > 0);
+    await feature.writeStatesFileDebounced.run();
+    assert.equal(write.mock.callCount(), 1);
 });
 
 test("Vim transitions, restoration, loading, sidebar previews and disabled saving are ignored", async t => {
-    const { feature, view, settings, move } = await setup(t);
+    const { feature, view, settings, move, write } = await setup(t);
     move(1, 1, true);
     view.leaf.restoring = true;
     move(2);
@@ -78,7 +92,8 @@ test("Vim transitions, restoration, loading, sidebar previews and disabled savin
     view.editor.cm.contentDOM.ownerDocument.activeElement = null;
     move(5);
     assert.deepEqual(feature.ephemeralStates, {});
-    assert.equal(feature.writeStatesFile.mock.callCount(), 0);
+    await feature.writeStatesFileDebounced.run();
+    assert.equal(write.mock.callCount(), 0);
 });
 
 for (const keepOldest of [false, true]) {
@@ -123,4 +138,94 @@ test("renaming an uncached note cannot introduce an undefined entry during evict
     view.file = { path: "B.md" };
     move(2);
     assert.equal(feature.getNumEphemeralStates(), 1);
+});
+
+test("unchanged positions skip writes, while selection, rename and deletion persist", async t => {
+    const { feature, events, move, write } = await setup(t);
+    const flush = () => feature.writeStatesFileDebounced.run();
+    move(2);
+    await flush();
+    move(2);
+    await flush();
+    assert.equal(write.mock.callCount(), 1);
+    move(2, 4);
+    await flush();
+    events.rename({ path: "B.md" }, "A.md");
+    await flush();
+    events.remove({ path: "B.md" });
+    await flush();
+    const snapshots = write.mock.calls.map(call => JSON.parse(call.arguments[1]));
+    assert.equal(snapshots.length, 4);
+    assert.equal(snapshots[2]["B.md"].cursor.to.ch, 4);
+    assert.deepEqual(snapshots[3], {});
+});
+
+test("unload flushes the latest change behind a slow write", async t => {
+    const { feature, write, move } = await setup(t);
+    let release, started;
+    const pending = new Promise(resolve => { release = resolve; });
+    const first = new Promise(resolve => { started = resolve; });
+    write.mock.mockImplementationOnce(() => { started(); return pending; });
+    move(1);
+    feature.writeStatesFileDebounced.run();
+    await first;
+    move(2);
+    feature.writeStatesFileDebounced.run();
+    move(3);
+    feature.onunload();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(write.mock.callCount(), 1);
+    release();
+    await feature.writeQueue;
+    assert.deepEqual(write.mock.calls.map(c => JSON.parse(c.arguments[1])["A.md"].cursor.from.ch), [1, 3]);
+});
+
+test("disabled storage retains unsaved positions and writes them when re-enabled", async t => {
+    const { feature, settings, move, write } = await setup(t);
+    const toggle = feature.settings.items.find(i => i.control.key === "restoreScrollFileEnabled");
+    settings.restoreScrollFileEnabled = false;
+    move(2);
+    await feature.writeStatesFileDebounced.run();
+    assert.equal(write.mock.callCount(), 0);
+    settings.restoreScrollFileEnabled = true;
+    toggle.onChange(true);
+    await feature.writeStatesFileDebounced.run();
+    assert.equal(write.mock.callCount(), 1);
+});
+
+test("a replacement instance waits for the previous instance's final snapshot", async t => {
+    const { feature, move, write } = await setup(t);
+    const vault = feature.plugin.app.vault;
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    let contents = "{}";
+    write.mock.mockImplementationOnce(async (_path, data) => {
+        await pending;
+        contents = data;
+    });
+    vault.adapter.exists = async () => true;
+    vault.adapter.read = async () => contents;
+    move(6);
+    feature.onunload();
+    const next = new RememberFileStateFeature();
+    next.plugin = feature.plugin;
+    const loaded = next.loadStatesFile();
+    await new Promise(resolve => setImmediate(resolve));
+    release();
+    await loaded;
+    assert.equal(next.ephemeralStates["A.md"].cursor.from.ch, 6);
+    assert.deepEqual(Object.getOwnPropertySymbols(vault), []);
+});
+
+test("a failed write disables storage without losing unsaved changes", async t => {
+    const { feature, settings, move, write } = await setup(t);
+    t.mock.method(console, "error", () => {});
+    write.mock.mockImplementationOnce(async () => { throw new Error("offline"); });
+    move(5);
+    await feature.writeStatesFileDebounced.run();
+    assert.equal(settings.restoreScrollFileEnabled, false);
+    settings.restoreScrollFileEnabled = true;
+    feature.settings.items.find(i => i.control.key === "restoreScrollFileEnabled").onChange(true);
+    await feature.writeStatesFileDebounced.run();
+    assert.equal(JSON.parse(write.mock.calls[1].arguments[1])["A.md"].cursor.from.ch, 5);
 });
